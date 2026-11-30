@@ -42,3 +42,16 @@ def test_min_distance_pair():
     assert any(n.startswith("iiwa_link_") for n in pair) and any(n.startswith("wall0_box") for n in pair), pair
     folded = recheck(lambda t: FOLDED if t < 1.0 else seq.crossings[0].q_star, seq, scene, dt=5e-3)
     assert all(n.startswith("iiwa_link_") for n in folded.min_distance_pair), folded.min_distance_pair
+
+
+def test_window_boundary_is_not_failed_by_rounding():
+    """A path on the window ball's boundary passes; a real excursion beyond it does not."""
+    seq, scene = _problem()
+    c = seq.crossings[0]
+    free = list(scene.free_joints)
+    direction = np.zeros(7)
+    direction[free] = 1.0 / np.sqrt(len(free))            # the corner of the inscribed box q* +/- tol / sqrt(n)
+    on_boundary = recheck(lambda t: c.q_star + c.tol * (1 + 1e-12) * direction, seq, scene, dt=5e-2)
+    assert on_boundary.window_excess > 0 and on_boundary.windows_ok, on_boundary.window_excess
+    outside = recheck(lambda t: c.q_star + c.tol * (1 + 1e-6) * direction, seq, scene, dt=5e-2)
+    assert not outside.windows_ok, outside.window_excess

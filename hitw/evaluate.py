@@ -22,6 +22,9 @@ from .sequences import Sequence
 
 RECHECK_DT = 1e-3
 RECHECK_CAP = 0.1      # m; min_signed_distance is reported capped at this
+# Planners that box the window (kto, gcs-box, iris-gcs) can put the path on the box corner,
+# exactly tol from q*, so the 2-norm exceeds tol by rounding alone (1e-16 rad seen).
+WINDOW_SLACK = 1e-9    # rad, window_excess at or below this honours the window
 
 
 @dataclass
@@ -35,13 +38,13 @@ class Recheck:
     collision_free : bool
         Minimum signed distance >= 0 on the grid.
     windows_ok : bool
-        Within tol of q*_i throughout every window.
+        Within tol of q*_i throughout every window, up to WINDOW_SLACK.
     min_signed_distance : float
         Meters, capped at the re-check cap.
     t_min : float
         Time of the minimum, seconds.
     window_excess : float
-        Max over windows of ||q - q*||_2 - tol in radians (<= 0 is ok).
+        Max over windows of ||q - q*||_2 - tol in radians (<= WINDOW_SLACK is ok).
     path_length : float
         Sum of 2-norm steps over the free joints, radians.
     peak_joint_vel : float
@@ -70,7 +73,7 @@ class Recheck:
     windows_ok: bool
     min_signed_distance: float
     t_min: float
-    window_excess: float          # max over windows of ||q - q*||_2 - tol (<= 0 is ok)
+    window_excess: float          # max over windows of ||q - q*||_2 - tol (<= WINDOW_SLACK is ok)
     path_length: float            # sum of 2-norm steps over the free joints, rad
     peak_joint_vel: float         # rad/s, finite difference on the grid
     n_samples: int
@@ -142,7 +145,7 @@ def recheck(q_of_t: Callable[[float], np.ndarray], seq: Sequence, scene: Scene,
     peak_v = float((np.abs(np.diff(free_q, axis=0)) / dt).max()) if len(ts) > 1 else 0.0
     peak_a = float((np.abs(np.diff(free_q, n=2, axis=0)) / dt ** 2).max()) if len(ts) > 2 else 0.0
     collision_free = bool(d[k] >= 0.0)
-    windows_ok = bool(excess <= 0.0)
+    windows_ok = bool(excess <= WINDOW_SLACK)
     phase = None
     if not collision_free:
         inside = any(c.t - c.delta <= ts[k] <= c.t + c.delta for c in seq.crossings)
