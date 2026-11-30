@@ -19,7 +19,8 @@ Connect task:
   complementarity.png    percent of shared problems run A solved and run B did not
 Find task:
   find_vs_eps.png        probability of a valid configuration per attempt vs eps, Wilson 95%
-  find_scaling.png       uniform-sampling hit rate vs eps (log-log) with eps^3 and eps^7 guides, and
+  find_scaling.png       hit rate of the uniform-sampling run with the most attempts vs eps (log-log)
+                         with eps^3 and eps^7 guides, and
                          the IK restarts' false-positive rate vs eps
   ecdf_find.png          Kaplan-Meier fraction of walls solved vs search time, one panel per (beta, eps)
   find_difficulty.png    walls solved vs binned opening area and eps / rho
@@ -579,7 +580,10 @@ def find_vs_eps(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
 
 def find_scaling(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
     summ = summarize_find(fd)
-    us = summ[(summ["method"] == "uniform-sampling") & (summ["valid"] > 0)]
+    sampling = summ[summ["method"] == "uniform-sampling"]
+    # the uniform-sampling run with the most attempts estimates the hit rate best
+    best = sampling.groupby("config_label")["attempts"].sum().idxmax() if len(sampling) else None
+    us = sampling[(sampling["config_label"] == best) & (sampling["valid"] > 0)]
     ik = fd[(fd["method"] == "ik-restarts") & fd["reported"].notna()]
     if not len(us) and not len(ik):
         return None
@@ -596,7 +600,8 @@ def find_scaling(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
         xs = np.geomspace(2, 20, 20)
         for power, lsty in ((3, "--"), (7, ":")):
             ax.plot(xs, p0 * (xs / e0) ** power, color=TEXT2, ls=lsty, lw=1, label=f"eps^{power}")
-    style(ax, "clearance eps (mm)", "uniform-sampling hit rate", "hit rate (Wilson 95%)", logy=True, eps_axis=True)
+    style(ax, "clearance eps (mm)", "uniform-sampling hit rate",
+          f"{runs.name(best)}: hit rate (Wilson 95%)" if best else "hit rate", logy=True, eps_axis=True)
     if ax.get_legend_handles_labels()[0]:
         ax.legend(frameon=False, fontsize=8)
     else:

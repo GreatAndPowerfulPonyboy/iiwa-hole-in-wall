@@ -135,7 +135,7 @@ def test_shipped_experiment_files_load():
         "iris-gcs[margin=default]", "rrt-connect"}
     assert set(main_exp["caps"].values()) == {120.0} and {t.pose_mode for t in main_exp["trials"]} == {"random"}
     assert len(load_experiment(ROOT / "experiments/regression.toml")["trials"]) == 110
-    assert len(load_experiment(ROOT / "experiments/find.toml")["trials"]) == 1440
+    assert len(load_experiment(ROOT / "experiments/find.toml")["trials"]) == 2160
     for name in ("pilot", "beta_sweep", "difficulty_study"):
         assert load_experiment(ROOT / f"experiments/{name}.toml")["trials"]
 

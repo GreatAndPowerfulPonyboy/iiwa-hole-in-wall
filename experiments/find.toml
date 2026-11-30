@@ -1,6 +1,7 @@
 # The find task: ik-restarts (K = 30) and uniform-sampling under the IK restarts'
-# search time on the same wall (equal compute), 30 seeds of random poses, the
-# 6-point eps grid, beta {0, 0.05, 0.1, 0.15}, 1 wall.
+# search time on the same wall (equal compute), plus uniform-sampling with a
+# fixed 300 s per wall for its hit rate; 30 seeds of random poses, the 6-point
+# eps grid, beta {0, 0.05, 0.1, 0.15}, 1 wall.
 #
 # Run:  python3 hitw sweep experiments/find.toml
 
@@ -22,3 +23,11 @@ cap = 1200.0
 [[run]]
 planner = "uniform-sampling"
 budget_from = "ik-restarts"
+
+# Hit-rate measurement: a fixed 300 s per wall, so the per-sample hit rate is
+# estimated well enough at small eps to fit its scaling with eps; max_samples is
+# raised so the budget, not the sample cap, ends the search.
+[[run]]
+planner = "uniform-sampling"
+config = { max_samples = 2000000 }
+cap = 300.0
