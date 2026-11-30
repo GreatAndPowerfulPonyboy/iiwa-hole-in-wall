@@ -26,7 +26,7 @@ class LinearConfig:
     lead: float = 0.0
 
 
-@planner("linear", config=LinearConfig, display_name="Straight line + dwell")
+@planner("linear", task="connect", config=LinearConfig, display_name="Straight line + dwell")
 def plan_linear(seq, svc, budget, rng, cfg):
     """Plan straight joint-space lines between the crossings, holding each q*_i through its window.
 

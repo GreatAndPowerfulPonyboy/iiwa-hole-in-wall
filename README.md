@@ -42,8 +42,8 @@ python3 hitw <command> --help         # every command's options
 The planners in `planners/` are the connectors `kto`
 (KinematicTrajectoryOptimization), `gcs-box` (GCS over tolerance boxes),
 `iris-gcs` (GCS over IRIS regions), `rrt-connect` and `linear` (the minimal
-example), and the finders `ik-restarts`, `uniform-sampling` and
-`bridge-test` (the tutorial's).
+example), and the finders `ik-restarts` and `uniform-sampling` (the
+tutorial's).
 
 ## Two kinds of planner
 
@@ -57,50 +57,34 @@ Every planner solves one of the two tasks, and its signature says which:
 A connector sees the whole problem, the crossing configurations included,
 and is graded on its trajectory.  A finder sees only the wall and never the
 configuration the opening was cut for; the harness grades each candidate it
-proposes.  `@planner(..., task="find")` registers a finder and the default
-(`task="connect"`) a connector.  The tutorial below builds a finder;
+proposes.  Every planner declares its task: `@planner(..., task="find")`
+registers a finder, `@planner(..., task="connect")` a connector.  The
+tutorial below walks through a finder;
 [Writing a connector](#writing-a-connector) covers the other kind.
 
-## Tutorial: adding a finding planner from a paper
+## Tutorial: a finder from start to results
 
-We'll add the **bridge test** (Hsu, Jiang, Reif and Sun, *The bridge test
-for sampling narrow passages with probabilistic roadmap planners*, ICRA
-2003) and compare it with uniform sampling on the find task.
-### Step 1: write the planner
-
-Every planner is one file in `planners/`.  Create `planners/bridge_test.py`:
+The simplest finder is `uniform-sampling` in `planners/uniform_sampling.py`:
+it draws configurations uniformly within the joint limits and proposes each
+one.  The whole planner is
 
 ```python
-from dataclasses import dataclass
-
-import numpy as np
-
-from hitw.api import planner
-
-
 @dataclass(frozen=True)
-class BridgeConfig:
-    sigma: float = 0.1         # rad, spread of a bridge's second end around its first
+class UniformSamplingConfig:
+    max_samples: int = 1_000_000
 
 
-@planner("bridge-test", task="find", config=BridgeConfig, display_name="Bridge test")
-def find_bridge(wall, svc, budget, rng, cfg):
-    scene, t = svc.scene, wall.t_cross
+@planner("uniform-sampling", task="find", config=UniformSamplingConfig, display_name="Uniform sampling")
+def find_uniform_sampling(wall, svc, budget, rng, cfg):
+    scene = svc.scene
     lo, hi = scene.free_limits()
-    while not budget.expired():
-        a = rng.uniform(lo, hi)
-        if not svc.in_collision(scene.q_full(a), t):
-            continue
-        b = np.clip(a + rng.normal(scale=cfg.sigma, size=a.shape), lo, hi)
-        if not svc.in_collision(scene.q_full(b), t):
-            continue
-        mid = scene.q_full((a + b) / 2)
-        if not svc.in_collision(mid, t):
-            yield mid
+    for _ in range(cfg.max_samples):
+        yield scene.q_full(rng.uniform(lo, hi))
 ```
 
-- `@planner` registers the function under the id `bridge-test`; `task="find"`
-  makes it a finder, and `config` is the dataclass of its options.
+- `@planner` registers the function under the id `uniform-sampling`;
+  `task="find"` makes it a finder, and `config` is the dataclass of its
+  options.
 - `wall` is what the finder may know about the wall (its boxes, size,
   `t_cross` when it is centred on the arm, `beta`, `eps`), never the
   configuration the opening was cut for.  `svc.in_collision(q, t)` checks a
@@ -108,32 +92,35 @@ def find_bridge(wall, svc, budget, rng, cfg):
   joint limits with the roll joints held to ±beta; `scene.q_full` turns the
   free joints into the full 7-vector.
 - A finder only proposes: each `yield` is a candidate, and the harness checks
-  it, counts it and times it.
+  it, counts it, times it and stops asking once the budget is spent.
 - Draw every random number from `rng`, and check `budget.expired()` in any
   loop that may run long between candidates.
 
-### Step 2: see that hitw found it
+A new finder is one more file in `planners/` written the same way; it is
+picked up by itself.
+
+### List and check it
 
 ```sh
 $ python3 hitw list
 ...
 find:
-  bridge-test          Bridge test    [planners.bridge_test]
-      sigma = 0.1
   ik-restarts          IK restarts    [planners.ik_restarts]
-  ...
+      K = 30
+      bound_factor = 0.5
+      major_iterations = 200
+  uniform-sampling     Uniform sampling    [planners.uniform_sampling]
+      max_samples = 1000000
 ```
 
-Files in `planners/` are picked up by themselves; one that fails to import
-is named at the top of this listing.
-
-### Step 3: check it
+A file in `planners/` that fails to import is named at the top of this
+listing.
 
 ```sh
-$ python3 hitw check bridge-test --budget 10
-check bridge-test (Bridge test, task find): seed 0, eps 10 mm, 1 wall, budget 10 s; nothing is written
-  beta = 0: 1 valid of 1 candidates (stopped: exhausted); first valid at attempt 1; hidden pose valid True; search 10.00 s of 10 s
-  beta = 0.1: 0 valid of 0 candidates (stopped: exhausted); first valid at attempt None; hidden pose valid True; search 10.00 s of 10 s
+$ python3 hitw check uniform-sampling --budget 10
+check uniform-sampling (Uniform sampling, task find): seed 0, eps 10 mm, 1 wall, budget 10 s; nothing is written
+  beta = 0: 1 valid of 24234 candidates (stopped: budget); first valid at attempt 16449; hidden pose valid True; search 10.00 s of 10 s
+  beta = 0.1: 0 valid of 23995 candidates (stopped: budget); first valid at attempt None; hidden pose valid True; search 10.00 s of 10 s
 check passed
 ```
 
@@ -141,81 +128,71 @@ check passed
 fails if the planner raises, proposes something that is not a 7-vector, or
 uses more than twice its budget.
 
-### Step 4: describe the comparison
+### Compare it with IK restarts
 
 An experiment is a TOML file: a grid of problems and the runs to put on it.
-Create `experiments/bridge.toml`:
+Save this as, say, `experiments/sampling.toml`:
 
 ```toml
-out = "out/bridge.jsonl"
+out = "out/sampling.jsonl"
 workers = 6
 
 [grid]
 seeds = "0-4"
 betas = [0.0, 0.1]
-eps = [0.02, 0.005]          # clearance, m
+eps = [0.02, 0.01]           # clearance, m
 n_walls = [1]
 
 [[run]]
-planner = "uniform-sampling"
-cap = 10.0                   # s of search per wall
+planner = "ik-restarts"
+config = { K = 5 }
+cap = 60.0                   # s of search per wall
 
 [[run]]
-planner = "bridge-test"
-cap = 10.0
+planner = "uniform-sampling"
+budget_from = "ik-restarts[K=5]"   # the IK run's search time on the same wall
 ```
 
 ```sh
-$ python3 hitw sweep experiments/bridge.toml --dry-run
-experiments/bridge.toml: 40 trials -> out/bridge.jsonl
-  uniform-sampling                     20 trials, budget 10 s
-  bridge-test                          20 trials, budget 10 s
+$ python3 hitw sweep experiments/sampling.toml --dry-run
+experiments/sampling.toml: 40 trials -> out/sampling.jsonl
+  ik-restarts[K=5]                     20 trials, budget 60 s
+  uniform-sampling                     20 trials, budget equal to ik-restarts[K=5]'s search time
+$ python3 hitw sweep experiments/sampling.toml
 ```
 
-### Step 5: run it
+About 45 s on 6 workers.  Each trial runs in its own process and is killed
+if it overruns its budget by more than 30 s.  Both runs face the same walls,
+because the problems depend only on the seed, and uniform sampling gets
+exactly the compute IK used on each wall.  Rerunning skips the trials
+already in `out/sampling.jsonl`.
+
+### Read the results
 
 ```sh
-$ python3 hitw sweep experiments/bridge.toml
+$ python3 hitw analyze out/sampling.jsonl
+          display  beta  eps  trials  valid  attempts        p        lo       hi  upper95
+IK restarts [K=5]     0 0.02       5      1        25     0.04    0.0071    0.195      NaN
+IK restarts [K=5]     0 0.01       5      1        25     0.04    0.0071    0.195      NaN
+IK restarts [K=5]   0.1 0.02       5      5        25      0.2    0.0886    0.391      NaN
+IK restarts [K=5]   0.1 0.01       5      4        25     0.16     0.064    0.347      NaN
+ Uniform sampling     0 0.02       5      0      9167        0         0 0.000419 0.000327
+ Uniform sampling     0 0.01       5      0      5793        0 -5.42e-20 0.000663 0.000518
+ Uniform sampling   0.1 0.02       5      2     36753 5.44e-05  1.49e-05 0.000198      NaN
+ Uniform sampling   0.1 0.01       5      0     36406        0         0 0.000106 8.24e-05
 ```
 
-About 1.5 minutes on 6 workers.  Each trial runs in its own process and is
-killed if it overruns its budget by more than 30 s.  Both runs face the same
-walls, because the problems depend only on the seed.  Rerunning skips the
-trials already in `out/bridge.jsonl`.
+(columns trimmed; the full table is written to
+`out/sampling_find_summary.csv`.)  `p` is the probability that one attempt
+is valid, with its Wilson 95% interval; after zero hits `upper95` bounds it.
+At equal compute uniform sampling makes thousands of attempts to IK's 25,
+but its hit rate falls with the size of the valid set, which shrinks as eps
+shrinks.  Compare finders by `valid` at equal budget, not by `p` per
+attempt.
 
-### Step 6: read the results
-
-```sh
-$ python3 hitw analyze out/bridge.jsonl
-         display  beta   eps  trials  valid  attempts        p
-     Bridge test     0  0.02       5      1         1        1
-     Bridge test     0 0.005       5      0         0      NaN
-     Bridge test   0.1  0.02       5      1         1        1
-     Bridge test   0.1 0.005       5      0         0      NaN
-Uniform sampling     0  0.02       5      3     99623 3.01e-05
-Uniform sampling     0 0.005       5      0    102835        0
-Uniform sampling   0.1  0.02       5      5     98128  5.1e-05
-Uniform sampling   0.1 0.005       5      0     97448        0
-```
-
-(columns trimmed; the full table, with Wilson 95% intervals, is written to
-`out/bridge_find_summary.csv`.)  Per attempt the bridge test looks perfect:
-every midpoint it proposed was a valid crossing.  But over the same 50 s of
-search per row it proposed one candidate, while uniform sampling found 3 and
-5.  Compare finders by `valid` at equal budget, not by `p` per attempt.
-
-### Step 7: try another setting
-
-```sh
-$ python3 hitw run --planner "bridge-test[sigma=0.3]" --seeds 0-4 --beta 0 0.1 --eps 0.02 0.005 \
-      --cap 10 --out out/bridge.jsonl
-$ python3 hitw analyze out/bridge.jsonl
-```
-
-The new rows appear as `Bridge test [sigma=0.3]` (run label
-`bridge-test[sigma=0.3]` in the records): each setting is its own run, next
-to the others in the same file.  In an experiment file the same
-run is `planner = "bridge-test"` with `config = { sigma = 0.3 }`.
+Each setting of a planner is its own run: `hitw run --planner
+"ik-restarts[K=10]" ...` or `config = { K = 10 }` in an experiment file
+adds rows labelled `IK restarts [K=10]` next to the others in the same file.
 
 ## Writing a connector
 
@@ -233,7 +210,7 @@ python3 hitw demo --planner linear --seed 3 --beta 0.1 --html out/linear.html
 |---|---|
 | `seq` | `q0` (start, 7-vector, rad); `crossings`, each with `q_star`, `t` (s), `delta` (half-width of the window in which the wall overlaps the arm, s) and `tol` (allowed 2-norm deviation from `q_star` in the window, rad); `T` (duration, s); `beta`; `eps` (m); `wall_y_of_t()` |
 | `svc` | `scene` (the scene the grading uses), `in_collision(q, t)`, `min_distance(q, t)`, `welded_scene(y)`, `swept_window_scene(i)`, `wall_absent_scene()`, `checker(scene)` (a Drake `SceneGraphCollisionChecker`, e.g. for IRIS), `drake_seed` (for Drake's own random generators) |
-| `budget` | `remaining()`, `expired()` |
+| `budget` | `remaining()`, `expired()`, `deadline` (the `time.perf_counter()` value at which it expires, or None) |
 | `rng`, `cfg` | as for finders |
 
 Return a `PlanOutcome(status, q_of_t, solve_time, ...)`.  `q_of_t(t)` must
@@ -277,7 +254,7 @@ hitw/           the benchmark: api (planner contract, registry), harness (trials
                 evaluate (the connect re-check), find (the find validity check), sweep, cli, the
                 scene, walls and problems, analysis (statistics), viz (Meshcat)
 planners/       every planner, one file each: kto.py, gcs.py (gcs-box, iris-gcs), rrt_connect.py,
-                ik_restarts.py, uniform_sampling.py, bridge_test.py (the tutorial), example_linear.py
+                ik_restarts.py, uniform_sampling.py, example_linear.py
 experiments/    experiment files for `hitw sweep`
 results/        results files
 scripts/        figures.py, calibrate_caps.py (planner budgets from a pilot),

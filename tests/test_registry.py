@@ -19,7 +19,7 @@ from hitw.api import PlanOutcome, planner
 from hitw.sequences import reference_path
 
 
-@planner("{id}", display_name="Reference path")
+@planner("{id}", task="connect", display_name="Reference path")
 def follow_reference(seq, svc, budget, rng, cfg):
     ref = reference_path(seq)
     return PlanOutcome(status="success", q_of_t=lambda t: ref.value(t).ravel(), solve_time=0.0,
@@ -53,8 +53,7 @@ def test_every_planner_in_planners_is_discovered():
                      "iris-gcs": ("connect", "planners.gcs"), "rrt-connect": ("connect", "planners.rrt_connect"),
                      "linear": ("connect", "planners.example_linear"),
                      "ik-restarts": ("find", "planners.ik_restarts"),
-                     "uniform-sampling": ("find", "planners.uniform_sampling"),
-                     "bridge-test": ("find", "planners.bridge_test")}, found
+                     "uniform-sampling": ("find", "planners.uniform_sampling")}, found
     assert {s.task for s in planners("find")} == {"find"}
     _raises(KeyError, lambda: get_planner("KTO"), "kto", "rrt-connect")
     src = get_planner("kto").source()
@@ -83,10 +82,15 @@ def test_external_file_lookup_and_errors():
 
 
 def test_decorator_validation():
-    _raises(ValueError, lambda: planner("a:b"), "':'")
-    _raises(ValueError, lambda: planner("a[b]"), "'['")
+    _raises(ValueError, lambda: planner("a:b", task="connect"), "':'")
+    _raises(ValueError, lambda: planner("a[b]", task="connect"), "'['")
     _raises(ValueError, lambda: planner("x", task="solve"), "connect")
-    _raises(ValueError, lambda: planner("x", config=dict), "dataclass")
+    _raises(ValueError, lambda: planner("x", task="connect", config=dict), "dataclass")
+
+
+def test_planner_requires_task():
+    _raises(TypeError, lambda: planner("x"), "task")
+    _raises(TypeError, lambda: planner("x", None), "positional")
 
 
 def test_external_planner_runs_and_records_its_source():

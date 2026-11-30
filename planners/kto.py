@@ -278,7 +278,7 @@ def plan_trajopt(
                               "evals_per_attempt": evals_per_attempt})
 
 
-@planner("kto", config=KtoConfig, display_name="KTO")
+@planner("kto", task="connect", config=KtoConfig, display_name="KTO")
 def plan_kto(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Generator, cfg: KtoConfig) -> PlanOutcome:
     """Plan a timed trajectory through the crossings with KinematicTrajectoryOptimization.
 
@@ -303,8 +303,7 @@ def plan_kto(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Genera
         evaluations and the info code of every attempt.
     """
     scene = svc.scene
-    deadline = None if budget.wall_clock is None else budget.started + budget.wall_clock
-    res = plan_trajopt(seq, scene, rng, cfg, deadline=deadline)
+    res = plan_trajopt(seq, scene, rng, cfg, deadline=budget.deadline)
     return PlanOutcome(status=res.status,
                        q_of_t=plant_q_of_t(res.traj, scene) if res.traj is not None else None,
                        solve_time=res.solve_time, n_evals=res.n_evals, iterations=res.iterations,

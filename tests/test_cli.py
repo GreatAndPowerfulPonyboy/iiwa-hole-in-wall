@@ -17,23 +17,23 @@ import numpy as np
 from hitw.api import PlanOutcome, planner
 
 
-@planner("{p}-raises", supports_beta_positive=False)
+@planner("{p}-raises", task="connect", supports_beta_positive=False)
 def raises(seq, svc, budget, rng, cfg):
     raise RuntimeError("boom")
 
 
-@planner("{p}-shape", supports_beta_positive=False)
+@planner("{p}-shape", task="connect", supports_beta_positive=False)
 def shape(seq, svc, budget, rng, cfg):
     return PlanOutcome(status="success", q_of_t=lambda t: np.zeros(8), solve_time=0.0)
 
 
-@planner("{p}-slow", supports_beta_positive=False)
+@planner("{p}-slow", task="connect", supports_beta_positive=False)
 def slow(seq, svc, budget, rng, cfg):
     time.sleep(1.5)
     return PlanOutcome(status="infeasible", q_of_t=None, solve_time=1.5)
 
 
-@planner("{p}-hangs", supports_beta_positive=False)
+@planner("{p}-hangs", task="connect", supports_beta_positive=False)
 def hangs(seq, svc, budget, rng, cfg):
     time.sleep(600)
 '''

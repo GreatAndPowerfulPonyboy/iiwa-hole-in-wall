@@ -8,7 +8,7 @@ import numpy as np
 
 from hitw.analysis import summarize
 from hitw.api import Budget, Services
-from hitw.harness import load_results, planner_rng, run_trial, trial_sequence
+from hitw.harness import find_trial, load_results, planner_rng, run_trial, timeout_record, trial_sequence
 from hitw.scene import in_collision, make_scene, min_distance
 from hitw.sweep import grid, run_sweep
 
@@ -18,20 +18,20 @@ from hitw.api import PlanOutcome, planner
 from hitw.sequences import reference_path
 
 
-@planner("{prefix}-reference", supports_beta_positive=False)
+@planner("{prefix}-reference", task="connect", supports_beta_positive=False)
 def reference(seq, svc, budget, rng, cfg):
     ref = reference_path(seq)
     return PlanOutcome(status="success", q_of_t=lambda t: ref.value(t).ravel(), solve_time=1.0,
                        region_build_time=2.0)
 
 
-@planner("{prefix}-sleeper")
+@planner("{prefix}-sleeper", task="connect")
 def sleeper(seq, svc, budget, rng, cfg):
     time.sleep(60.0)
     return PlanOutcome(status="infeasible", q_of_t=None, solve_time=60.0)
 
 
-@planner("{prefix}-nap")
+@planner("{prefix}-nap", task="connect")
 def nap(seq, svc, budget, rng, cfg):
     time.sleep(0.2)
     return PlanOutcome(status="infeasible", q_of_t=None, solve_time=0.2)
@@ -134,3 +134,35 @@ def test_kill_timer_records_the_budget_clock_not_the_cap():
         run_sweep(grid(["kto"], [0], [0.0], [0.02], [1]), q, cap=0.01, startup_grace=0.2, workers=1, verbose=False)
         (k,) = load_results(q)
         assert k["killed"] and k["solve_time"] is None and k["startup_time"] is None and not k["budget_overrun"]
+
+
+def test_budget_deadline():
+    b = Budget(2.0)
+    assert b.deadline == b.started + 2.0
+    assert Budget(None).deadline is None
+
+
+def test_services_count_queries():
+    seq = trial_sequence(0, 0.0, 0.02, 1)
+    c = seq.crossings[0]
+    svc = Services(seq, drake_seed=0)
+    assert (svc.n_collision_checks, svc.n_distance_evals) == (0, 0)
+    svc.in_collision(c.q_star, c.t)
+    svc.in_collision(c.q_star, c.t)
+    svc.min_distance(c.q_star, c.t)
+    assert (svc.n_collision_checks, svc.n_distance_evals) == (2, 1)
+    from hitw.api import WallView
+    wsvc = Services.for_wall(WallView.of(seq.walls[0], 0.0, 0.02, seq.speed))
+    assert (wsvc.n_collision_checks, wsvc.n_distance_evals) == (0, 0)
+    wsvc.in_collision(c.q_star, c.t)
+    wsvc.min_distance(c.q_star, c.t)
+    assert (wsvc.n_collision_checks, wsvc.n_distance_evals) == (1, 1)
+
+
+def test_records_carry_query_counts():
+    r = run_trial("linear", seed=0, beta=0.0, eps=0.02, n_walls=1, recheck_dt=5e-3)
+    assert r["n_collision_checks"] == 0 and r["n_distance_evals"] == 0
+    f = find_trial("uniform-sampling", seed=0, beta=0.0, eps=0.02, cap=0.2)
+    assert f["n_collision_checks"] == 0 and f["n_distance_evals"] == 0
+    t = timeout_record("linear", 0, 0.0, 0.02, 1, 1.0)
+    assert t["n_collision_checks"] is None and t["n_distance_evals"] is None

@@ -112,6 +112,11 @@ class Budget:
         """Return True once the budget is used up (never when unlimited)."""
         return self.wall_clock is not None and self.elapsed() >= self.wall_clock
 
+    @property
+    def deadline(self) -> float | None:
+        """The ``time.perf_counter()`` value at which the budget expires; None when unlimited."""
+        return None if self.wall_clock is None else self.started + self.wall_clock
+
 
 class Services:
     """Per-trial resources the harness hands to a planner.
@@ -140,6 +145,10 @@ class Services:
         random_seed, GCS rounding_seed).  Equal to the trial seed so existing
         results are unchanged.  Do not use it to seed NumPy; use the rng
         argument.
+    n_collision_checks : int
+        Calls to `in_collision` so far.
+    n_distance_evals : int
+        Calls to `min_distance` so far.
 
     Examples
     --------
@@ -161,6 +170,8 @@ class Services:
         self._wall_y = seq.wall_y_of_t()
         self._scenes: dict = {}
         self._checkers: dict = {}
+        self.n_collision_checks = 0
+        self.n_distance_evals = 0
 
     @classmethod
     def for_wall(cls, view: "WallView", drake_seed: int = 0) -> "Services":
@@ -188,6 +199,7 @@ class Services:
         svc.drake_seed = int(drake_seed)
         svc._wall_y = view.wall_y_of_t()
         svc._scenes, svc._checkers = {}, {}
+        svc.n_collision_checks = svc.n_distance_evals = 0
         return svc
 
     def _cached(self, key, build):
@@ -298,6 +310,7 @@ class Services:
         bool
         """
         from .scene import in_collision
+        self.n_collision_checks += 1
         return in_collision(self.scene, q_full, self._wall_y(t))
 
     def min_distance(self, q_full: np.ndarray, t: float, cap: float = 0.5) -> float:
@@ -319,6 +332,7 @@ class Services:
             else, capped at `cap` (see `hitw.scene.min_distance`).
         """
         from .scene import min_distance
+        self.n_distance_evals += 1
         return min_distance(self.scene, q_full, self._wall_y(t), cap=cap)
 
 
@@ -530,7 +544,7 @@ def parse_ref(ref: str) -> tuple[str, dict[str, str]]:
     return head.strip(), overrides
 
 
-def planner(id: str, *, task: str = "connect", config: type | None = None, display_name: str | None = None,
+def planner(id: str, *, task: str, config: type | None = None, display_name: str | None = None,
             supports_beta_positive: bool = True):
     """Register a planner function under `id`.
 
@@ -574,7 +588,7 @@ def planner(id: str, *, task: str = "connect", config: type | None = None, displ
     Examples
     --------
     >>> from hitw.api import PlanOutcome, planner
-    >>> @planner("hold-start", display_name="Hold start")
+    >>> @planner("hold-start", task="connect", display_name="Hold start")
     ... def hold_start(seq, svc, budget, rng, cfg):
     ...     return PlanOutcome(status="success", q_of_t=lambda t: seq.q0, solve_time=0.0)
     """

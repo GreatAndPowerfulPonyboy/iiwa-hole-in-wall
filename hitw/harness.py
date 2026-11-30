@@ -215,6 +215,7 @@ def timeout_record(method: str, seed: int, beta: float, eps: float, n_walls: int
               "time_to_success": None, "wall_clock_cap": cap, "killed": True,
               "region_build_time": None, "region_volume": None, "iterations": None, "n_evals": None,
               "min_signed_distance": None, "path_length": None, "peak_joint_vel": None,
+              "n_collision_checks": None, "n_distance_evals": None,
               "roll_draw": None, "sequence": None})
     return r
 
@@ -337,6 +338,7 @@ def run_trial(method: str, seed: int, beta: float, eps: float, n_walls: int, *,
         "time_to_success": out.solve_time + (out.region_build_time or 0.0) if status == "success" else None,
         "region_build_time": out.region_build_time, "region_volume": out.region_volume,
         "iterations": out.iterations, "n_evals": out.n_evals, "solver_info": out.solver_info,
+        "n_collision_checks": svc.n_collision_checks, "n_distance_evals": svc.n_distance_evals,
         "min_signed_distance": rc.min_signed_distance if rc else None,
         "t_min": rc.t_min if rc else None,
         "window_excess": rc.window_excess if rc else None,
@@ -479,6 +481,7 @@ def find_trial(method: str, seed: int, beta: float, eps: float, *, config=None, 
               "first_valid_min_distance": first["min_distance"] if first else None,
               "attempts_per_s": n / search if search > 0 else None, "stopped": stopped,
               "valid_qs": valid_qs, "valid_dist_to_q_star": dists,
+              "n_collision_checks": svc.n_collision_checks, "n_distance_evals": svc.n_distance_evals,
               "total_time": time.perf_counter() - t_start})
     if attempts:
         r["attempts"] = attempts

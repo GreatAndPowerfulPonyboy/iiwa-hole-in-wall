@@ -459,10 +459,6 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
     return res
 
 
-def _deadline(budget: Budget) -> float | None:
-    return None if budget.wall_clock is None else budget.started + budget.wall_clock
-
-
 def _outcome(res: GcsResult, seq: Sequence, scene: Scene) -> PlanOutcome:
     extras = {"solver": res.solver_name, "solution_result": res.solution_result, **res.extras}
     if res.traj is not None:
@@ -473,7 +469,7 @@ def _outcome(res: GcsResult, seq: Sequence, scene: Scene) -> PlanOutcome:
                        region_volume=res.region_volume, extras=extras)
 
 
-@planner("gcs-box", config=GcsBoxConfig, display_name="GCS (boxes)")
+@planner("gcs-box", task="connect", config=GcsBoxConfig, display_name="GCS (boxes)")
 def plan_gcs_box(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Generator,
                  cfg: GcsBoxConfig) -> PlanOutcome:
     """Plan through a GCS chain of tolerance-box windows and whole-joint-box transits.
@@ -500,7 +496,7 @@ def plan_gcs_box(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Ge
     return _outcome(solve_gcs_box(seq, svc.scene, svc.drake_seed, cfg), seq, svc.scene)
 
 
-@planner("iris-gcs", config=IrisGcsConfig, display_name="IRIS + GCS")
+@planner("iris-gcs", task="connect", config=IrisGcsConfig, display_name="IRIS + GCS")
 def plan_iris_gcs(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Generator,
                   cfg: IrisGcsConfig) -> PlanOutcome:
     """Plan through a GCS chain of IRIS regions.
@@ -526,4 +522,4 @@ def plan_iris_gcs(seq: Sequence, svc: Services, budget: Budget, rng: np.random.G
     PlanOutcome
         Status, q(t), solve time, region build time and region volumes.
     """
-    return _outcome(solve_iris_gcs(seq, svc, cfg, deadline=_deadline(budget)), seq, svc.scene)
+    return _outcome(solve_iris_gcs(seq, svc, cfg, deadline=budget.deadline), seq, svc.scene)

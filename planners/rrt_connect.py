@@ -299,7 +299,7 @@ def rrt_q_of_t(knots: list, T: float):
     return q_of_t
 
 
-@planner("rrt-connect", config=RrtConnectConfig, display_name="RRT-Connect")
+@planner("rrt-connect", task="connect", config=RrtConnectConfig, display_name="RRT-Connect")
 def plan_rrt_connect(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Generator,
                      cfg: RrtConnectConfig) -> PlanOutcome:
     """Plan a timed trajectory through the crossings with time-aware RRT-Connect.
@@ -323,7 +323,6 @@ def plan_rrt_connect(seq: Sequence, svc: Services, budget: Budget, rng: np.rando
         Status, the piecewise-linear q(t), solve time and the sample count
         (as ``iterations``).
     """
-    deadline = None if budget.wall_clock is None else budget.started + budget.wall_clock
-    res = plan_rrt(seq, svc.scene, rng, cfg, deadline=deadline)
+    res = plan_rrt(seq, svc.scene, rng, cfg, deadline=budget.deadline)
     return PlanOutcome(status=res.status, q_of_t=rrt_q_of_t(res.knots, seq.T) if res.knots else None,
                        solve_time=res.solve_time, iterations=res.iterations, extras=res.extras)
