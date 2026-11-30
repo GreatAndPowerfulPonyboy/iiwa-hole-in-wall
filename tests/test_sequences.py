@@ -57,10 +57,61 @@ def test_toppra_time_and_transit():
 
 
 def test_random_sequence_reproducible():
-    scene = make_scene([], beta=0.1)
-    a = random_sequence(2, np.random.default_rng(3), 0.1, 0.01, scene)
-    b = random_sequence(2, np.random.default_rng(3), 0.1, 0.01, scene)
+    a = random_sequence(2, np.random.default_rng(3), 0.1, 0.01, roll_rng=np.random.default_rng(4))
+    b = random_sequence(2, np.random.default_rng(3), 0.1, 0.01, roll_rng=np.random.default_rng(4))
     assert a is not None and b is not None
     assert [c.name for c in a.crossings] == [c.name for c in b.crossings]
     assert np.allclose(a.q_stars(), b.q_stars())
     assert a.crossings[0].name != a.crossings[1].name
+
+
+PAIRED = (0.0, 0.05, 0.1, 0.15)
+
+
+def test_base_poses_are_shared_across_beta_and_eps():
+    """For a seed, wall count and pose mode, the pitch joints of every q* are the
+    same at every beta and eps; the rolls are beta times one offset vector u."""
+    from hitw.harness import trial_sequence
+    for mode in ("letter", "random"):
+        for n in (1, 2):
+            for seed in range(3):
+                seqs = {(b, e): trial_sequence(seed, b, e, n, pose_mode=mode) for b in PAIRED for e in (0.02, 0.005)}
+                assert all(s is not None for s in seqs.values()), (mode, n, seed)
+                base = seqs[(0.0, 0.02)]
+                pitch = base.q_stars()[:, list(params.PITCH_JOINTS)]
+                u = seqs[(0.15, 0.02)].q_stars()[:, list(params.ROLL_JOINTS)] / 0.15
+                assert np.all(np.abs(u) <= 1.0)
+                for (b, e), s in seqs.items():
+                    assert np.allclose(s.q_stars()[:, list(params.PITCH_JOINTS)], pitch), (mode, n, seed, b, e)
+                    assert np.allclose(s.q_stars()[:, list(params.ROLL_JOINTS)], b * u), (mode, n, seed, b, e)
+                    assert [c.name for c in s.crossings] == [c.name for c in base.crossings]
+
+
+def test_random_poses_are_valid_and_diverse():
+    from hitw.harness import trial_sequence
+    from hitw.kinematics import bare_arm
+    from hitw.scene import min_distance
+    from hitw.sequences import MIN_POSE_SEPARATION, SELF_CLEARANCE, certified_infeasible
+    arm = make_scene([], beta=0.15)
+    names = set()
+    for seed in range(6):
+        seq = trial_sequence(seed, 0.15, 0.01, 2, pose_mode="random")
+        assert seq is not None, seed
+        assert not certified_infeasible(seq)[0]
+        prev = seq.q0
+        for c in seq.crossings:
+            assert min_distance(arm, c.q_star, -5.0, cap=0.1) >= SELF_CLEARANCE
+            corners = bare_arm().corners(c.q_star)
+            assert min(p[:, 2].min() for k, p in corners.items() if k not in ("iiwa_link_0", "iiwa_link_1")) > 0
+            assert np.linalg.norm((c.q_star - prev)[list(params.PITCH_JOINTS)]) >= MIN_POSE_SEPARATION
+            prev = c.q_star
+            names.add(tuple(np.round(c.q_star, 3)))
+    assert len(names) == 12                                                   # no pose drawn twice
+
+
+def test_velocity_certificate():
+    from hitw.sequences import certified_infeasible
+    bad, info = certified_infeasible(make_sequence([Q_L, LETTER_POSES["Z"]], beta=0.0, eps=0.02, spacing=0.8))
+    assert bad and info["legs"][1]["needed"] > info["legs"][1]["available"], info
+    ok, info = certified_infeasible(make_sequence([Q_L], beta=0.0, eps=0.02))
+    assert not ok and 0 < info["ratio"] < 1, info

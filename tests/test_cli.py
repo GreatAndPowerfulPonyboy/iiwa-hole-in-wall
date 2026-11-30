@@ -145,3 +145,18 @@ def test_python3_hitw_runs_the_command_line():
     p = subprocess.run([sys.executable, "-I", "-S", "hitw", "list"], cwd=ROOT, capture_output=True, text=True,
                        timeout=60)                                        # no site-packages: no dependencies
     assert p.returncode == 1 and "is not installed for" in p.stderr and "README.md" in p.stderr, p.stderr
+
+
+def test_pose_mode_in_experiment_files_and_grid():
+    from hitw.sweep import grid
+    assert {t.pose_mode for t in grid(["linear"], [0], [0.0], [0.02], [1])} == {"letter"}
+    ts = grid(["linear"], [0], [0.0], [0.02], [1], pose_mode="random")
+    assert ts[0].pose_mode == "random" and ts[0].key[-1] == "random"
+    with tempfile.TemporaryDirectory() as d:
+        toml = Path(d) / "x.toml"
+        toml.write_text('out = "x.jsonl"\n[grid]\nseeds = "0"\nbetas = [0.0]\neps = [0.02]\nn_walls = [1]\n'
+                        'pose_mode = "random"\n[[run]]\nplanner = "linear"\n[[run]]\nplanner = "gcs-box"\n'
+                        'pose_mode = "letter"\n')
+        exp = load_experiment(toml)
+    modes = {t.config_label: t.pose_mode for t in exp["trials"]}
+    assert modes == {"linear": "random", "gcs-box": "letter"}, modes

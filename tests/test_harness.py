@@ -42,8 +42,10 @@ def test_run_trial_record():
         append_result(p, r)
         append_result(p, dict(r, seed=1))
         rs = load_results(p)
-        assert len(rs) == 2 and trial_key(rs[0]) == ("kto", "kto", 0, 0.0, 0.02, 1)
-        assert done_keys(p) == {("kto", "kto", 0, 0.0, 0.02, 1), ("kto", "kto", 1, 0.0, 0.02, 1)}
+        assert len(rs) == 2 and trial_key(rs[0]) == ("kto", "kto", 0, 0.0, 0.02, 1, "letter")
+        assert done_keys(p) == {("kto", "kto", 0, 0.0, 0.02, 1, "letter"), ("kto", "kto", 1, 0.0, 0.02, 1, "letter")}
+        legacy = {k: v for k, v in rs[0].items() if k != "pose_mode"}
+        assert trial_key(legacy) == trial_key(rs[0])
         old = {k: v for k, v in r.items() if k not in ("task", "config_label", "planner_config")}
         append_result(p, dict(old, method="KTO", seed=2))                # the earlier record format
         try:
@@ -76,3 +78,35 @@ def test_sweep_runs_trials_in_subprocesses():
         assert stats.run == 2 and stats.killed == 0 and len(rs) == 2
         assert {r["config_label"] for r in rs} == {"gcs-box", "gcs-box[max_rounded_paths=3]"}
         assert all(r["status"] == "success" and not r["killed"] for r in rs)
+
+
+DIFFICULTY = ("wall_boxes", "opening_area", "open_fraction", "arm_depth", "eps_over_rho", "q_star_limit_margin",
+              "linear_feasible", "linear_min_distance", "velocity_utilization", "total_joint_travel",
+              "certified_infeasible")
+
+
+def test_connect_records_carry_difficulty_and_diagnostics():
+    with tempfile.TemporaryDirectory() as d:
+        cache = Path(d) / "difficulty"
+        g = run_trial("gcs-box", 0, 0.0, 0.02, 2, recheck_dt=5e-3, pose_mode="random", difficulty_cache=cache)
+        lin = run_trial("linear", 0, 0.0, 0.02, 2, recheck_dt=5e-3, pose_mode="random", difficulty_cache=cache)
+        assert len(list(cache.iterdir())) == 1
+    assert g["pose_mode"] == "random" and lin["pose_mode"] == "random"
+    for k in DIFFICULTY:
+        assert k in g and g[k] == lin[k], (k, g.get(k), lin.get(k))
+    assert len(g["wall_boxes"]) == 2 and len(g["opening_area"]) == 2 and 0 < g["open_fraction"][0] < 1
+    assert isinstance(g["linear_feasible"], bool) and g["certified_infeasible"] is False
+    assert g["linear_feasible"] == (lin["status"] == "success")
+    assert g["velocity_utilization"] > 0 and g["total_joint_travel"] > 0 and g["eps_over_rho"] > 0
+    for k in ("peak_joint_accel", "collision_phase", "min_distance_pair"):
+        assert k in g
+    assert "solution_result" in g["planner_extras"] and "solution_result" in lin["planner_extras"]
+    json.dumps(g)
+
+
+def test_find_records_carry_difficulty():
+    from hitw.harness import find_trial
+    r = find_trial("uniform-sampling", 0, 0.1, 0.02, cap=0.2, pose_mode="random")
+    assert r["pose_mode"] == "random"
+    for k in ("wall_boxes", "opening_area", "open_fraction", "arm_depth", "eps_over_rho", "q_star_limit_margin"):
+        assert isinstance(r[k], (int, float)), (k, r.get(k))

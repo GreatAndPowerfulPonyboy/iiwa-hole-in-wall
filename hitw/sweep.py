@@ -17,6 +17,7 @@ import numpy as np
 
 from .harness import (append_result, done_keys, find_trial, load_results, planner_ref, resolve, run_trial,
                       timeout_record)
+from .sequences import POSE_MODES
 
 STARTUP_GRACE = 30.0
 
@@ -44,6 +45,8 @@ class Trial:
         Config label of a reference run whose median search time on the same
         (seed, beta, eps) is this trial's budget (equal compute); None means
         the sweep's cap.
+    pose_mode : {"letter", "random"}
+        How the problem's crossing poses are drawn.
     """
 
     method: str
@@ -56,13 +59,15 @@ class Trial:
     config: tuple
     task: str
     budget_from: str | None = None
+    pose_mode: str = "letter"
 
     @property
     def key(self) -> tuple:
-        return (self.method, self.config_label, self.seed, self.beta, self.eps, self.n_walls)
+        return (self.method, self.config_label, self.seed, self.beta, self.eps, self.n_walls, self.pose_mode)
 
 
-def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict | None = None) -> list[Trial]:
+def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict | None = None,
+         pose_mode: str = "letter") -> list[Trial]:
     """Return the trials of a full grid.
 
     Parameters
@@ -85,6 +90,8 @@ def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict
         (seed, beta, eps) as their budget, e.g.
         ``{"uniform-sampling": "ik-restarts"}``.  The reference must be a
         find run of the grid.
+    pose_mode : {"letter", "random"}
+        How every trial's crossing poses are drawn.
 
     Returns
     -------
@@ -94,9 +101,11 @@ def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict
     ------
     KeyError, ValueError
         If a reference or an option is invalid, two entries resolve to the
-        same config label, or a `budget_from` entry does not name two
-        different find runs of the grid.
+        same config label, a `budget_from` entry does not name two
+        different find runs of the grid, or `pose_mode` is unknown.
     """
+    if pose_mode not in POSE_MODES:
+        raise ValueError(f"pose_mode must be one of {POSE_MODES}, got {pose_mode!r}")
     resolved, labels = [], {}
     for entry in entries:
         ref, options = (entry, None) if isinstance(entry, str) else entry
@@ -118,12 +127,12 @@ def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict
         if spec.task == "find" and n != n_walls_values[0]:
             continue
         trials.append(Trial(spec.id, label, int(s), float(b), float(e), 1 if spec.task == "find" else int(n),
-                            ref, cfg, spec.task, budget_from.get(label, budget_from.get(spec.id))))
+                            ref, cfg, spec.task, budget_from.get(label, budget_from.get(spec.id)), pose_mode))
     return trials
 
 
 def _crash_record(t: Trial, cap: float | None, elapsed: float, e: Exception) -> dict:
-    r = timeout_record(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap, dict(t.config))
+    r = timeout_record(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap, dict(t.config), pose_mode=t.pose_mode)
     r.update({"status": "infeasible", "failure_label": "infeasible_reported", "killed": False,
               "solve_time": elapsed, "total_time": elapsed, "error": f"{type(e).__name__}: {e}"})
     return r
@@ -140,20 +149,29 @@ def _worker(t: Trial, out_path: str, cap: float | None, budget: float | None, bu
     try:
         if t.task == "find":
             r = find_trial(t.planner, t.seed, t.beta, t.eps, config=dict(t.config), cap=cap, budget=budget,
-                           budget_source=budget_source, t_process_start=t_spawn, on_planner_start=mark)
+                           budget_source=budget_source, t_process_start=t_spawn, on_planner_start=mark,
+                           pose_mode=t.pose_mode)
         else:
             r = run_trial(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap=cap, config=dict(t.config),
-                          t_process_start=t_spawn, on_planner_start=mark)
+                          t_process_start=t_spawn, on_planner_start=mark, pose_mode=t.pose_mode,
+                          difficulty_cache=difficulty_cache(out_path))
     except Exception as e:  # a crash is recorded, not lost; its timing is the real elapsed time
         r = _crash_record(t, cap, time.perf_counter() - t0, e)
     append_result(out_path, r)
 
 
+def difficulty_cache(out_path: str | Path) -> Path:
+    """Return the directory beside a results file where its trials share per-problem difficulty results."""
+    out_path = Path(out_path)
+    return out_path.with_name(out_path.stem + "_difficulty")
+
+
 def reference_budget(records: list[dict], t: Trial) -> float | None:
-    """Return the median search time of run `t.budget_from` on t's (seed, beta, eps), or None if there is none."""
+    """Return the median search time of run `t.budget_from` on t's (seed, beta, eps, pose_mode), or None if there is none."""
     times = [r.get("search_time", r.get("planner_wall_clock")) for r in records
              if r["config_label"] == t.budget_from and int(r["seed"]) == t.seed
-             and float(r["beta"]) == t.beta and float(r["eps"]) == t.eps]
+             and float(r["beta"]) == t.beta and float(r["eps"]) == t.eps
+             and r.get("pose_mode", "letter") == t.pose_mode]
     times = [x for x in times if x is not None]
     return float(np.median(times)) if times else None
 
@@ -287,7 +305,8 @@ def _run_queue(queue, out_path, cap_of, startup_grace, workers, verbose, poll, c
                 append_result(out_path, timeout_record(
                     t.planner, t.seed, t.beta, t.eps, t.n_walls, wall_clock, dict(t.config),
                     planner_time=(now - t_planner) if t_planner else None,
-                    startup_time=(t_planner - t_spawn) if t_planner else None, kill_timer=kill))
+                    startup_time=(t_planner - t_spawn) if t_planner else None, kill_timer=kill,
+                    pose_mode=t.pose_mode))
                 stats.run += 1
                 stats.killed += 1
                 if verbose:

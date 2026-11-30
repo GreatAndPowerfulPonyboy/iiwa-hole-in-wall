@@ -129,8 +129,8 @@ def test_budget():
 
 SEED_NAMES = {"seed", "drake_seed"}
 # The only NumPy streams derived from the trial seed: the problem stream and
-# the planner stream (a spawned child, independent of it).
-ALLOWED = {("hitw/harness.py", "trial_rng"), ("hitw/harness.py", "planner_rng")}
+# its spawned children, the planner stream and the roll-offset stream.
+ALLOWED = {("hitw/harness.py", "trial_rng"), ("hitw/harness.py", "planner_rng"), ("hitw/harness.py", "roll_rng")}
 
 
 def _seeded_default_rng_calls(source: str):

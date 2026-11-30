@@ -147,7 +147,8 @@ def cmd_run(args) -> int:
     from .sweep import grid, run_sweep
     options = parse_options(args.config)
     spec, cfg = resolve(args.planner, options)
-    trials = grid([(args.planner, options)], parse_seeds(args.seeds), args.beta, args.eps, args.walls)
+    trials = grid([(args.planner, options)], parse_seeds(args.seeds), args.beta, args.eps, args.walls,
+                  pose_mode=args.poses)
     if args.budget_from:
         trials = [dataclasses.replace(t, budget_from=args.budget_from) for t in trials]
     run_sweep(trials, args.out, cap=args.cap, startup_grace=args.startup_grace, workers=args.workers)
@@ -163,7 +164,8 @@ def load_experiment(path: str | Path) -> dict:
     path : str or Path
         TOML file with top-level ``out``, optional ``workers`` and
         ``startup_grace``, a ``[grid]`` table (``seeds``, ``betas``,
-        ``eps``, ``n_walls``) and one ``[[run]]`` table per run with
+        ``eps``, ``n_walls``, optional ``pose_mode``, "letter" by default)
+        and one ``[[run]]`` table per run with
         ``planner``, optional ``config`` (a table of options), ``cap``
         (seconds), ``budget_from`` (a reference run's config label) and any
         grid key to override for this run.
@@ -183,7 +185,7 @@ def load_experiment(path: str | Path) -> dict:
     from .sweep import grid
     spec = tomllib.loads(Path(path).read_text())
     base = spec.get("grid", {})
-    allowed = {"planner", "config", "cap", "budget_from", "seeds", "betas", "eps", "n_walls"}
+    allowed = {"planner", "config", "cap", "budget_from", "seeds", "betas", "eps", "n_walls", "pose_mode"}
     trials, caps, counts, labels = [], {}, {}, {}
     for i, run in enumerate(spec.get("run", [])):
         extra = set(run) - allowed
@@ -194,7 +196,8 @@ def load_experiment(path: str | Path) -> dict:
         if missing:
             raise ValueError(f"{path}: run {i + 1} ({run['planner']}) has no {missing} in [grid] or the run")
         ts = grid([(run["planner"], run.get("config", {}))], parse_seeds(g["seeds"]), [float(b) for b in g["betas"]],
-                  [float(e) for e in g["eps"]], [int(n) for n in g["n_walls"]])
+                  [float(e) for e in g["eps"]], [int(n) for n in g["n_walls"]],
+                  pose_mode=run.get("pose_mode", base.get("pose_mode", "letter")))
         label = ts[0].config_label
         if label in labels:
             raise ValueError(f"{path}: runs {labels[label]} and {i + 1} are both {label!r}")
@@ -355,6 +358,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--beta", nargs="+", type=float, default=[0.0])
     p.add_argument("--eps", nargs="+", type=float, default=[0.01], help="clearance, m")
     p.add_argument("--walls", nargs="+", type=int, default=[1])
+    p.add_argument("--poses", choices=("letter", "random"), default="letter",
+                   help="crossing poses: the letter poses or sampled within the joint limits")
     p.add_argument("--seeds", default="0-9", help="e.g. 0-99 or 0,1,5")
     p.add_argument("--out", default="results.jsonl")
     p.add_argument("--cap", type=float, default=None, help="planner budget, s")

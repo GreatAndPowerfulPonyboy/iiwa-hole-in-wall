@@ -28,8 +28,10 @@ T_TAIL = 3.0
 # Imposed joint velocity and acceleration limits: this fraction of the model's.
 LIMIT_SCALE = 0.5
 
-# Report grid.
-BETAS = (0.0, 0.1)
+# Report grid.  A problem is accepted only if it is valid at every beta of
+# BETAS (sequences.random_sequence), so the same seed gives the same base
+# poses at each of them.
+BETAS = (0.0, 0.05, 0.1, 0.15)
 EPS_GRID = tuple(float(e) for e in np.geomspace(0.02, 0.002, 6))   # 20 mm .. 2 mm
 N_WALLS = (1, 2)
 
