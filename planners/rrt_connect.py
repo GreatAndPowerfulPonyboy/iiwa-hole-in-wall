@@ -14,7 +14,6 @@ rarely join.  Each window is an intermediate goal:
 the segment ends at (q*_i, t_i - delta_i), the arm holds q*_i through the
 window, and the next segment starts at (q*_i, t_i + delta_i).
 
-Pattern: reference ps3/rrt_planning.py (extend / connect / join).
 Acceleration limits are not enforced: the path is piecewise linear in time.
 """
 

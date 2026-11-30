@@ -513,8 +513,8 @@ def load_results(path: str | Path) -> list[dict]:
     Raises
     ------
     ValueError
-        If a record lacks any of `REQUIRED_FIELDS`; files in the earlier
-        record format are converted with ``scripts/migrate_results.py``.
+        If a record lacks any of `REQUIRED_FIELDS` (a record in an earlier
+        format).
     """
     path = Path(path)
     if not path.exists():
@@ -529,7 +529,7 @@ def load_results(path: str | Path) -> list[dict]:
             missing = [k for k in REQUIRED_FIELDS if k not in r]
             if missing:
                 raise ValueError(f"{path}:{n}: record of method {r.get('method')!r} lacks {missing}: it is not "
-                                 f"in the current record format; convert the file with scripts/migrate_results.py")
+                                 f"in the current record format")
             out.append(r)
     return out
 

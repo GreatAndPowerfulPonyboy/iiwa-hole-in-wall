@@ -15,8 +15,9 @@ are held within ±beta, with beta = 0 restricting to planar motion.  There are t
 Results are graded against a signed-distance collision recheck.
 
 ## Install
-As a prelimininary, to not upset Drake's model downloader when parsing the iiwa, keep the repo under a path without spaces.
-i.e store it under /home/user/Projects/hitw instead of /home/user/My Projects/hitw
+Keep the repository under a path without spaces: Drake's model downloader
+fails on one when it parses the iiwa (`/home/user/Projects/hitw`, not
+`/home/user/My Projects/hitw`).
 
 ### Dependencies
 Python 3.13 with `drake` 1.58.0, `numpy` 2.5.4, `scipy` 1.18.1, `shapely`
@@ -26,8 +27,7 @@ Python 3.13 with `drake` 1.58.0, `numpy` 2.5.4, `scipy` 1.18.1, `shapely`
 ```sh
 uv venv --python 3.13 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-source .venv/bin/activate 
-#If you use [fish, the friendly interactive shell](https://github.com/fish-shell/fish-shell/) the source command changes to source .venv/bin/activate.fish
+source .venv/bin/activate          # fish: source .venv/bin/activate.fish
 
 ```
 ## Quick start
@@ -265,9 +265,8 @@ exact McNemar tests between runs on shared seeds).
 `python3 scripts/figures.py <results files> --out figures/` draws the
 figures.
 
-The results in `results/` come from the pilot and smoke runs.  The
-`.v2.jsonl` files are those runs converted to the current record format by
-`scripts/migrate_results.py`; analysis reads only the current format.  GCS
+Analysis reads only the current record format and names any record that
+predates it.  GCS
 uses Clarabel (MOSEK was unlicensed), so its timings are not comparable to
 published MOSEK numbers.
 
@@ -281,7 +280,7 @@ planners/       every planner, one file each: kto.py, gcs.py (gcs-box, iris-gcs)
                 ik_restarts.py, uniform_sampling.py, bridge_test.py (the tutorial), example_linear.py
 experiments/    experiment files for `hitw sweep`
 results/        results files
-scripts/        figures.py, calibrate_caps.py (planner budgets from a pilot), migrate_results.py,
+scripts/        figures.py, calibrate_caps.py (planner budgets from a pilot),
                 gen_letter_poses.py (the crossing poses), wall_clearance_demo.py, env_check.py
 tests/          python3 tests/run_tests.py
 ```

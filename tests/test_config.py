@@ -77,7 +77,7 @@ def test_config_labels_round_trip():
 
 
 def test_old_names_are_rejected_with_the_valid_ids():
-    for old in ("KTO", "M1", "GCS", "IrisNp2+GCS", "RRT-Connect", "B"):
+    for old in ("KTO", "Kto1", "GCS", "IrisNp2+GCS", "RRT-Connect", "B"):
         _raises(lambda: resolve(old), "kto", "gcs-box", "iris-gcs", "rrt-connect", "ik-restarts", exc=KeyError)
         _raises(lambda: run_trial(old, 0, 0.0, 0.02, 1), "kto", exc=KeyError)
         _raises(lambda: grid([old], [0], [0.0], [0.02], [1]), "kto", exc=KeyError)

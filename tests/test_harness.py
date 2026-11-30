@@ -50,7 +50,7 @@ def test_run_trial_record():
             load_results(p)
             raise AssertionError("an earlier-format record must be refused")
         except ValueError as e:
-            assert "migrate_results.py" in str(e) and ":3:" in str(e)
+            assert "current record format" in str(e) and ":3:" in str(e)
 
 
 def test_sweep_kill_timer_and_resume():

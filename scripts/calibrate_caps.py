@@ -10,7 +10,7 @@ sweep kills a process at budget + startup_grace, so the proposed grace is
 the largest p95 over runs of the time spent outside the planner (total_time
 - planner time, plus spawn and imports, which total_time does not see).
 
-Run:  .venv/bin/python scripts/calibrate_caps.py results/pilot_m5.v2.jsonl --ceiling 300
+Run:  .venv/bin/python scripts/calibrate_caps.py results/pilot.jsonl --ceiling 300
 Writes <stem>_caps.json beside the input: {config label: planner budget in seconds}.
 """
 
