@@ -62,7 +62,7 @@ def test_iris_gcs_one_wall():
     scene = make_scene(seq.walls, beta=0.0)
     res = solve_iris_gcs(seq, Services(seq, scene, drake_seed=0), cfg=IrisGcsConfig(iris="zo", threads=2))
     print(f"  iris-gcs: {res.status} build={res.region_build_time:.2f}s solve={res.solve_time:.2f}s "
-          f"window vol {res.region_volume['windows'][0]['ellipsoid']:.2e}")
+          f"window vol {res.post_metrics()['windows'][0]['ellipsoid']:.2e}")
     assert res.status == "success", res
     rc = recheck(gcs_q_of_t(res.traj, scene, seq), seq, scene, dt=2e-3)
     assert rc.collision_free and rc.window_excess < 1e-6
@@ -93,10 +93,45 @@ def test_iris_gcs_at_2mm_scaled_margin_succeeds_and_default_margin_is_reported()
     print(f"  default margin: {res.solution_result} after {res.region_build_time:.1f}s build")
     for variant in ("zo", "np2"):
         res = solve_iris_gcs(seq, Services(seq, scene, drake_seed=0), cfg=IrisGcsConfig(iris=variant, threads=2, margin="scaled"))
-        w = res.region_volume["windows"][0]
+        w = res.post_metrics()["windows"][0]
         print(f"  {variant} scaled margin {res.region_volume['window_margin'][0]:.2e}: {res.status} build={res.region_build_time:.1f}s "
               f"ellipsoid vol {w['ellipsoid']:.2e} box_in={w['contains_tolerance_box']}")
         assert res.status == "success", res
         assert w["contains_q_star"] and w["contains_tolerance_box"]
         rc = recheck(gcs_q_of_t(res.traj, scene, seq), seq, scene, dt=2e-3)
         assert rc.collision_free and rc.window_excess < 1e-6, rc
+
+
+def test_region_volume_is_off_the_planner_clock():
+    """region_volume is diagnostics: it never runs while the planner does,
+    and post_metrics supplies it afterwards, on success, IRIS seed failure
+    and budget expiry alike."""
+    import planners.gcs as gcs
+    from hitw.api import Budget
+    from hitw.harness import planner_rng, run_trial
+    real, calls = gcs.region_volume, []
+
+    def counting(region, seed=0):
+        calls.append(1)
+        return real(region, seed)
+
+    gcs.region_volume = counting
+    try:
+        for eps, n_walls, cfg, budget, result in ((0.02, 1, IrisGcsConfig(), None, None),
+                                                  (0.002, 1, IrisGcsConfig(margin="default"), None, "iris_seed_failed"),
+                                                  (0.02, 2, IrisGcsConfig(), 0.0, "budget_expired")):
+            seq = _seq(eps=eps, poses=("L", "SLASH")[:n_walls])
+            calls.clear()
+            out = gcs.plan_iris_gcs(seq, Services(seq, drake_seed=0), Budget(budget), planner_rng(0), cfg)
+            assert out.extras["solution_result"] == result or (result is None and out.status == "success"), out
+            assert calls == [], f"region_volume ran {len(calls)} times on the planner's clock"
+            vol = out.post_metrics()
+            n = len(vol["windows"]) + len(vol["transits"])
+            assert n >= 1 and len(calls) == n
+            assert all(v["ellipsoid"] > 0 for v in vol["windows"] + vol["transits"])
+        r = run_trial("iris-gcs", 0, 0.0, 0.02, 1, recheck_dt=5e-3)
+    finally:
+        gcs.region_volume = real
+    w = r["region_volume"]["windows"][0]
+    assert w["ellipsoid"] > 0 and w["contains_q_star"] and "contains_tolerance_box" in w
+    assert r["region_volume"]["transits"][0]["ellipsoid"] > 0

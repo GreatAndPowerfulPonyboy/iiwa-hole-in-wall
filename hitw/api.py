@@ -61,6 +61,11 @@ class PlanOutcome:
     extras : dict
         Anything else worth recording; must be JSON-serializable after numpy
         arrays are converted to lists.
+    post_metrics : callable or None
+        ``post_metrics() -> dict``: diagnostics too costly to compute on the
+        planner's clock.  The harness calls it after it has stopped the
+        clock and records the result as ``region_volume``; it is not
+        recorded itself.
     """
 
     status: str
@@ -72,6 +77,7 @@ class PlanOutcome:
     region_volume: dict | None = None
     solver_info: list = field(default_factory=list)
     extras: dict = field(default_factory=dict)
+    post_metrics: Callable[[], dict] | None = field(default=None, repr=False)
 
 
 @dataclass

@@ -19,6 +19,12 @@ n_walls = [1, 2]
 planner = "kto"
 cap = 18.2
 
+# velocity limits only, like gcs-box, iris-gcs and rrt-connect
+[[run]]
+planner = "kto"
+config = { acceleration_bounds = false }
+cap = 18.2
+
 [[run]]
 planner = "gcs-box"
 cap = 0.2

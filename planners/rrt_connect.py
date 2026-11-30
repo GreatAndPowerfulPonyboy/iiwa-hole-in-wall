@@ -3,7 +3,9 @@ between windows, time-aware.
 
 The wall moves, so a configuration-space planner alone cannot say whether an
 edge is free: each edge is a straight line in (q, t), checked with the wall
-at wall_y(t) at every sample, at joint-space resolution finer than eps / rho,
+at wall_y(t) at every sample, finer than eps / rho in joint space and
+0.5 eps / v in time (the wall moves at most eps / 2 between samples, so an
+edge that barely moves in q while the wall sweeps past is still checked),
 and must respect the per-joint velocity limits.  Samples are configurations
 only; the forward tree assigns each node its earliest arrival time (max-speed
 travel from the parent) and the backward tree its latest departure time, so
@@ -21,11 +23,12 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
 from hitw.api import Budget, PlanOutcome, Services, planner
-from hitw.scene import Scene, in_collision
+from hitw.scene import Scene
 from hitw.sequences import Sequence
 
 MAX_SAMPLES = 5000          # per segment
@@ -118,10 +121,14 @@ class _Tree:
 
 
 class _Segment:
-    def __init__(self, scene: Scene, wall_y, vmax: np.ndarray, res: float, rng: np.random.Generator,
-                 step: float = STEP, goal_bias: float = GOAL_BIAS):
-        self.scene, self.wall_y, self.vmax, self.res, self.rng = scene, wall_y, vmax, res, rng
-        self.step, self.goal_bias = step, goal_bias
+    """RRT-Connect between two (q, t) states.  `collides(q_full, t)` checks a
+    configuration with the wall at its position at time t; edges are sampled
+    every `res` rad in q and every `t_res` s in time, whichever is finer."""
+
+    def __init__(self, scene: Scene, collides: Callable[[np.ndarray, float], bool], vmax: np.ndarray, res: float,
+                 rng: np.random.Generator, step: float = STEP, goal_bias: float = GOAL_BIAS, t_res: float = 0.0):
+        self.scene, self.collides, self.vmax, self.res, self.rng = scene, collides, vmax, res, rng
+        self.step, self.goal_bias, self.t_res = step, goal_bias, t_res
         self.lo, self.hi = scene.free_limits()
         self.checks = 0
         self.t_lo, self.t_hi = 0.0, np.inf
@@ -131,13 +138,15 @@ class _Segment:
         return dt > 0 and bool(np.all(np.abs(qb - qa) <= self.vmax * dt + 1e-12))
 
     def edge_free(self, qa, ta, qb, tb) -> bool:
-        n = max(1, int(np.ceil(np.linalg.norm(qb - qa) / self.res)))
+        n_q = int(np.ceil(np.linalg.norm(qb - qa) / self.res))
+        n_t = int(np.ceil(abs(tb - ta) / self.t_res)) if self.t_res > 0 else 1
+        n = max(1, n_q, n_t)
         for k in range(1, n + 1):
             a = k / n
             q = qa + (qb - qa) * a
             t = ta + (tb - ta) * a
             self.checks += 1
-            if in_collision(self.scene, self.scene.q_full(q), self.wall_y(t)):
+            if self.collides(self.scene.q_full(q), t):
                 return False
         return True
 
@@ -217,9 +226,12 @@ class _Segment:
             a, b = b, a
         return None, max_samples, "iteration_limit"
 
-    def shortcut(self, knots, iters: int):
+    def shortcut(self, knots, iters: int, deadline: float | None = None):
+        """Up to `iters` random shortcuts, stopping early at `deadline` (perf_counter)."""
         knots = list(knots)
         for _ in range(iters):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             if len(knots) < 3:
                 break
             i, j = sorted(self.rng.integers(0, len(knots), size=2))
@@ -231,7 +243,7 @@ class _Segment:
         return knots
 
 
-def plan_rrt(seq: Sequence, scene: Scene, rng: np.random.Generator,
+def plan_rrt(seq: Sequence, svc: Services, rng: np.random.Generator,
              cfg: RrtConnectConfig | None = None, deadline: float | None = None) -> RrtResult:
     """Plan a timed piecewise-linear trajectory through the crossings with RRT-Connect.
 
@@ -239,15 +251,17 @@ def plan_rrt(seq: Sequence, scene: Scene, rng: np.random.Generator,
     ----------
     seq : Sequence
         The crossings, walls and timing.
-    scene : Scene
-        The prismatic-wall scene of `seq`.
+    svc : Services
+        Trial services; every edge sample is a ``svc.in_collision`` query on
+        ``svc.scene``.
     rng : numpy.random.Generator
         The planner's random stream (samples, goal bias, shortcuts).
     cfg : RrtConnectConfig, optional
         Planner options; None means the defaults.
     deadline : float, optional
-        ``time.perf_counter()`` value checked before every sample; once it
-        has passed the segment stops with status "timeout".  None means no
+        ``time.perf_counter()`` value checked before every sample and every
+        shortcut attempt; once it has passed the segment stops with status
+        "timeout" (a shortcut stops early with what it has).  None means no
         limit.
 
     Returns
@@ -255,12 +269,14 @@ def plan_rrt(seq: Sequence, scene: Scene, rng: np.random.Generator,
     RrtResult
         Status, the (q_full, t) knots in time order (or None) and the sample count.
     """
+    scene = svc.scene
     assert scene.wall_joint is not None
     cfg = cfg or RrtConnectConfig()
     max_samples, shortcut_iters = cfg.max_samples, cfg.shortcut_iters
     res = min(MAX_EDGE_STEP, 0.5 * seq.eps / seq.rho)
-    seg = _Segment(scene, seq.wall_y_of_t(), scene.velocity_limits(), res, rng,
-                   step=cfg.step, goal_bias=cfg.goal_bias)
+    t_res = 0.5 * seq.eps / seq.speed if seq.speed > 0 else 0.0
+    seg = _Segment(scene, svc.in_collision, scene.velocity_limits(), res, rng,
+                   step=cfg.step, goal_bias=cfg.goal_bias, t_res=t_res)
     t0 = time.perf_counter()
     knots_all: list[tuple[np.ndarray, float]] = []
     q_prev, t_prev = scene.q_free(seq.q0), 0.0
@@ -274,7 +290,7 @@ def plan_rrt(seq: Sequence, scene: Scene, rng: np.random.Generator,
         if knots is None:
             status = st
             break
-        knots = seg.shortcut(knots, shortcut_iters)
+        knots = seg.shortcut(knots, shortcut_iters, deadline)
         per_segment[-1]["knots_after_shortcut"] = len(knots)
         knots_all += knots if not knots_all else knots[1:]
         knots_all.append((q_goal, c.t + c.delta))         # hold through the window
@@ -282,10 +298,12 @@ def plan_rrt(seq: Sequence, scene: Scene, rng: np.random.Generator,
     dt = time.perf_counter() - t0
     if status != "success":
         return RrtResult(status=status, knots=None, solve_time=dt, iterations=total,
-                         extras={"segments": per_segment, "edge_resolution": res, "checks": seg.checks})
+                         extras={"segments": per_segment, "edge_resolution": res, "time_resolution": t_res,
+                                 "checks": seg.checks})
     knots_full = [(scene.q_full(q), t) for q, t in knots_all]
     return RrtResult(status="success", knots=knots_full, solve_time=dt, iterations=total,
-                     extras={"segments": per_segment, "edge_resolution": res, "checks": seg.checks})
+                     extras={"segments": per_segment, "edge_resolution": res, "time_resolution": t_res,
+                                 "checks": seg.checks})
 
 
 def rrt_q_of_t(knots: list, T: float):
@@ -311,7 +329,7 @@ def plan_rrt_connect(seq: Sequence, svc: Services, budget: Budget, rng: np.rando
     svc : Services
         Trial services; edges are checked on ``svc.scene``.
     budget : Budget
-        Wall-clock budget, checked before every sample.
+        Wall-clock budget, checked before every sample and shortcut attempt.
     rng : numpy.random.Generator
         The planner's random stream (samples, goal bias, shortcuts).
     cfg : RrtConnectConfig
@@ -323,6 +341,6 @@ def plan_rrt_connect(seq: Sequence, svc: Services, budget: Budget, rng: np.rando
         Status, the piecewise-linear q(t), solve time and the sample count
         (as ``iterations``).
     """
-    res = plan_rrt(seq, svc.scene, rng, cfg, deadline=budget.deadline)
+    res = plan_rrt(seq, svc, rng, cfg, deadline=budget.deadline)
     return PlanOutcome(status=res.status, q_of_t=rrt_q_of_t(res.knots, seq.T) if res.knots else None,
                        solve_time=res.solve_time, iterations=res.iterations, extras=res.extras)

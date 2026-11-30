@@ -324,6 +324,7 @@ def run_trial(method: str, seed: int, beta: float, eps: float, n_walls: int, *,
     r.update(_budget_fields(cap, r["planner_wall_clock"]))
     if not isinstance(out, PlanOutcome):
         raise TypeError(f"{spec.id} returned {type(out).__name__}, not PlanOutcome")
+    region_volume = out.post_metrics() if out.post_metrics is not None else out.region_volume
     if out.q_of_t is not None:
         for t in (0.0, 0.5 * seq.T, seq.T):
             q = np.asarray(out.q_of_t(t))
@@ -336,7 +337,7 @@ def run_trial(method: str, seed: int, beta: float, eps: float, n_walls: int, *,
         "status": status, "failure_label": label, "solver_status": out.status,
         "solve_time": out.solve_time,
         "time_to_success": out.solve_time + (out.region_build_time or 0.0) if status == "success" else None,
-        "region_build_time": out.region_build_time, "region_volume": out.region_volume,
+        "region_build_time": out.region_build_time, "region_volume": region_volume,
         "iterations": out.iterations, "n_evals": out.n_evals, "solver_info": out.solver_info,
         "n_collision_checks": svc.n_collision_checks, "n_distance_evals": svc.n_distance_evals,
         "min_signed_distance": rc.min_signed_distance if rc else None,

@@ -43,8 +43,8 @@ def test_unknown_option_names_valid_fields():
 
 
 def test_string_values_are_converted():
-    c = resolve_config(KtoConfig, {"major_iter_limit": "50", "retry": "false", "bound": "none"})
-    assert c.major_iter_limit == 50 and c.retry is False and c.bound is None
+    c = resolve_config(KtoConfig, {"major_iter_limit": "50", "acceleration_bounds": "false", "bound": "none"})
+    assert c.major_iter_limit == 50 and c.acceleration_bounds is False and c.bound is None
     assert resolve_config(KtoConfig, {"bound": "0.004"}).bound == 0.004
     assert resolve_config(IrisGcsConfig, {"margin": "0.001"}).margin == 0.001
     assert resolve_config(IrisGcsConfig, {"margin": "default"}).margin == "default"
@@ -68,12 +68,13 @@ def test_config_labels_round_trip():
         s, c = resolve(label)
         assert s is spec and c == cfg
     kto = get_planner("kto")
-    assert kto.config_label(kto.make_config({"retry": False, "bound": 0.004})) == "kto[bound=0.004,retry=false]"
-    assert resolve("kto[bound=0.004,retry=false]")[1] == KtoConfig(bound=0.004, retry=False)
+    assert (kto.config_label(kto.make_config({"acceleration_bounds": False, "bound": 0.004}))
+            == "kto[bound=0.004,acceleration_bounds=false]")
+    assert resolve("kto[bound=0.004,acceleration_bounds=false]")[1] == KtoConfig(bound=0.004, acceleration_bounds=False)
     assert parse_ref("a.py:f[x=1, y = two]") == ("a.py:f", {"x": "1", "y": "two"})
-    _raises(lambda: parse_ref("kto[retry]"), "key=value")
-    assert resolve("kto[retry=false]", {"retry": "false"})[1].retry is False
-    _raises(lambda: resolve("kto[retry=false]", {"retry": True}), "different values")
+    _raises(lambda: parse_ref("kto[acceleration_bounds]"), "key=value")
+    assert resolve("kto[acceleration_bounds=false]", {"acceleration_bounds": "false"})[1].acceleration_bounds is False
+    _raises(lambda: resolve("kto[acceleration_bounds=false]", {"acceleration_bounds": True}), "different values")
 
 
 def test_old_names_are_rejected_with_the_valid_ids():

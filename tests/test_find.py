@@ -126,3 +126,32 @@ def test_equal_compute_sweep():
                     budget_from={"uniform-sampling": "ik-restarts[K=2]"})
         run_sweep([t for t in lone if t.method == "uniform-sampling"] + [], q, verbose=False)   # reference absent
         assert load_results(q) == []
+
+
+def test_ik_restarts_builds_its_program_once():
+    import planners.ik_restarts as ikm
+    from hitw.harness import find_trial
+    real, built = ikm.InverseKinematics, []
+
+    def counting(*args):
+        built.append(1)
+        return real(*args)
+
+    ikm.InverseKinematics = counting
+    try:
+        r = find_trial("ik-restarts", 0, 0.0, 0.02, config={"K": 4})
+    finally:
+        ikm.InverseKinematics = real
+    assert len(built) == 1 and r["n_attempts"] == 4, (len(built), r["n_attempts"])
+    assert len({tuple(np.round(a["q"], 6)) for a in r["attempts"]}) == 4
+
+
+def test_ik_restarts_stops_when_the_budget_expires():
+    from hitw.api import Budget, Services, WallView
+    from hitw.harness import trial_sequence
+    from planners.ik_restarts import IkRestartsConfig, find_ik_restarts
+    seq = trial_sequence(0, 0.0, 0.02, 1)
+    view = WallView.of(seq.walls[0], 0.0, 0.02, seq.speed)
+    out = list(find_ik_restarts(view, Services.for_wall(view), Budget(0.0), np.random.default_rng(0),
+                                IkRestartsConfig(K=5)))
+    assert out == [], len(out)

@@ -24,6 +24,12 @@ level.  SNOPT's "Time limit" option is accepted and ignored in this build
 (info 1 after 1.4 s with a 1 ms limit, while "Major iterations limit" set the
 same way takes effect), so a solve is bounded only by the sweep's kill timer;
 the budget is checked between attempts.
+
+Multi-start: attempt 0 starts from the reference path; each further attempt
+(up to max_restarts in all) perturbs the arm rows of that warm start, clipped
+to the joint limits and to the window tolerance boxes so every start
+satisfies the box constraints, and the first attempt SNOPT reports solved is
+kept.
 """
 
 from __future__ import annotations
@@ -51,7 +57,8 @@ CPS_PER_INTERVAL = 15          # control points per crossing interval
 DISTANCE_DT = 0.1              # s between sampled minimum-distance constraints
 INFLUENCE_OFFSET = 0.02        # m, influence distance = bound + this
 MAJOR_ITER_LIMIT = 500
-RETRY_NOISE = 0.05             # rad, perturbation of the warm start on retry
+MAX_RESTARTS = 10
+RETRY_NOISE = 0.05             # rad, perturbation of the warm start on a restart
 
 # SNOPT info codes (snopt7 manual, section 4): 1-3 optimal, 11-16 infeasible,
 # 31-34 iteration or time limits.
@@ -65,7 +72,7 @@ _INFO_STATUS = {**{i: "success" for i in (1, 2, 3)},
 class PlanResult:
     status: str                               # success | infeasible | iteration_limit | timeout
     traj: BsplineTrajectory | None            # plant-space q(t) on [0, T], or None
-    solve_time: float                         # total wall-clock in the solver, s (both attempts)
+    solve_time: float                         # total wall-clock in the solver, s (all attempts)
     attempts: int
     solver_info: list[int]                    # SNOPT info code per attempt
     cost: float | None = None
@@ -89,8 +96,7 @@ def plant_q_of_t(traj: BsplineTrajectory, scene: Scene):
     return q_of_t
 
 
-def warm_start(seq: Sequence, scene: Scene, basis: BsplineBasis, rng: np.random.Generator | None = None,
-               noise: float = 0.0) -> np.ndarray:
+def warm_start(seq: Sequence, scene: Scene, basis: BsplineBasis) -> np.ndarray:
     """Control points (n_pos, N): arm rows from reference_path sampled at the
     Greville abscissae, wall row = wall_y at those times."""
     n_pos = scene.plant.num_positions()
@@ -103,8 +109,39 @@ def warm_start(seq: Sequence, scene: Scene, basis: BsplineBasis, rng: np.random.
         t = seq.T * gj
         C[arm_idx, j] = scene.q_free(ref.value(t).ravel())
         C[scene.wall_joint.position_start(), j] = wall_y(t)
-    if noise > 0:
-        C[arm_idx, :] += rng.normal(scale=noise, size=(len(arm_idx), len(g)))
+    return C
+
+
+def restart_warm_start(C: np.ndarray, arm_idx: list[int], lo: np.ndarray, hi: np.ndarray, window_boxes: list,
+                       rng: np.random.Generator, noise: float) -> np.ndarray:
+    """Perturb the arm rows of a warm start, keeping it inside its boxes.
+
+    Parameters
+    ----------
+    C : ndarray, shape (n_pos, N)
+        Control points of the unperturbed warm start.
+    arm_idx : list of int
+        Rows of the free arm joints; every other row (the wall) is copied.
+    lo, hi : ndarray, shape (len(arm_idx),)
+        Joint limits of the free joints, radians.
+    window_boxes : list of (columns, box_lo, box_hi)
+        Control-point columns active in a window and the tolerance box they
+        are constrained to.
+    rng : numpy.random.Generator
+        Source of the perturbation.
+    noise : float
+        Standard deviation of the perturbation, radians.
+
+    Returns
+    -------
+    ndarray, shape (n_pos, N)
+    """
+    C = C.copy()
+    arm = C[arm_idx, :] + rng.normal(scale=noise, size=(len(arm_idx), C.shape[1]))
+    arm = np.clip(arm, np.asarray(lo)[:, None], np.asarray(hi)[:, None])
+    for cols, box_lo, box_hi in window_boxes:
+        arm[:, cols] = np.clip(arm[:, cols], np.asarray(box_lo)[:, None], np.asarray(box_hi)[:, None])
+    C[arm_idx, :] = arm
     return C
 
 
@@ -123,10 +160,12 @@ class KtoConfig:
         Seconds between sampled minimum-distance constraints.
     major_iter_limit : int
         SNOPT major iterations limit per attempt.
-    retry : bool
-        Make a second attempt from a perturbed warm start if the first fails.
+    max_restarts : int
+        Attempts in all: the reference warm start, then perturbed ones until
+        one succeeds or the budget is spent.
     retry_noise : float
-        Standard deviation in radians of the warm-start perturbation on retry.
+        Standard deviation in radians of the warm-start perturbation on a
+        restart.
     acceleration_bounds : bool
         Impose the joint acceleration limits as well as the velocity limits.
     """
@@ -135,9 +174,13 @@ class KtoConfig:
     cps_per_interval: int = CPS_PER_INTERVAL
     distance_dt: float = DISTANCE_DT
     major_iter_limit: int = MAJOR_ITER_LIMIT
-    retry: bool = True
+    max_restarts: int = MAX_RESTARTS
     retry_noise: float = RETRY_NOISE
     acceleration_bounds: bool = True
+
+    def __post_init__(self):
+        if self.max_restarts < 1:
+            raise ValueError(f"max_restarts must be at least 1, got {self.max_restarts}")
 
 
 def plan_trajopt(
@@ -158,7 +201,7 @@ def plan_trajopt(
     scene : Scene
         The prismatic-wall scene of `seq`.
     rng : numpy.random.Generator
-        The planner's random stream (used only for the retry perturbation).
+        The planner's random stream (used only for the restart perturbations).
     cfg : KtoConfig, optional
         Planner options; None means the defaults.
     deadline : float, optional
@@ -175,7 +218,7 @@ def plan_trajopt(
     """
     cfg = cfg or KtoConfig()
     bound, cps_per_interval, distance_dt = cfg.bound, cfg.cps_per_interval, cfg.distance_dt
-    major_iter_limit, retry, acceleration_bounds = cfg.major_iter_limit, cfg.retry, cfg.acceleration_bounds
+    major_iter_limit, acceleration_bounds = cfg.major_iter_limit, cfg.acceleration_bounds
     assert scene.wall_joint is not None, "plan_trajopt needs the prismatic-wall scene"
     assert scene.beta == seq.beta
     plant = scene.plant
@@ -222,7 +265,7 @@ def plan_trajopt(
     trajopt.AddPathVelocityConstraint(zero_lo, zero_hi, 0.0)
     trajopt.AddPathVelocityConstraint(zero_lo, zero_hi, 1.0)
 
-    window_cps = []
+    window_cps, window_boxes = [], []
     for c in seq.crossings:
         s_lo, s_hi = (c.t - c.delta) / T, (c.t + c.delta) / T
         active = basis.ComputeActiveBasisFunctionIndices([s_lo, s_hi])
@@ -231,6 +274,7 @@ def plan_trajopt(
         for j in active:
             prog.AddBoundingBoxConstraint(q_star - half, q_star + half, cp[arm_idx, j])
         window_cps.append(list(active))
+        window_boxes.append((list(active), q_star - half, q_star + half))
 
     distance = MinimumDistanceLowerBoundConstraint(plant, bound, scene.plant_context, None, INFLUENCE_OFFSET)
     s_samples = np.linspace(0.0, 1.0, int(np.ceil(T / distance_dt)) + 1)
@@ -251,12 +295,14 @@ def plan_trajopt(
 
     infos, evals_per_attempt, total = [], [], 0.0
     status, traj, cost = "infeasible", None, None
-    for attempt in range(2 if retry else 1):
+    C0 = warm_start(seq, scene, basis)
+    for attempt in range(cfg.max_restarts):
         if deadline is not None and time.perf_counter() >= deadline:
             status = "timeout"
             break
         evals[0] = 0
-        C = warm_start(seq, scene, basis, rng, noise=cfg.retry_noise if attempt else 0.0)
+        C = C0 if attempt == 0 else restart_warm_start(C0, arm_idx, lo_free, hi_free, window_boxes, rng,
+                                                       cfg.retry_noise)
         prog.SetInitialGuess(cp, C)
         prog.SetInitialGuess(trajopt.duration(), T)
         t0 = time.perf_counter()
@@ -292,7 +338,7 @@ def plan_kto(seq: Sequence, svc: Services, budget: Budget, rng: np.random.Genera
         Wall-clock budget, checked before each attempt; SNOPT is not
         interrupted mid-solve (its "Time limit" is ignored in this build).
     rng : numpy.random.Generator
-        The planner's random stream (retry perturbation).
+        The planner's random stream (restart perturbations).
     cfg : KtoConfig
         Planner options.
 

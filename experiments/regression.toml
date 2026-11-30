@@ -18,6 +18,11 @@ planner = "kto"
 cap = 900.0
 
 [[run]]
+planner = "kto"
+config = { acceleration_bounds = false }
+cap = 900.0
+
+[[run]]
 planner = "gcs-box"
 cap = 900.0
 

@@ -5,7 +5,8 @@ SNOPT from K uniformly random initial guesses under
 AddMinimumDistanceLowerBoundConstraint(bound), bound = eps / 2 by default:
 with bound = eps the feasible set is the 0.07 mm of realized slack around
 the configuration the opening was cut for.  The constraint covers wall pairs
-and arm self pairs.  One candidate per restart, with SNOPT's outcome
+and arm self pairs.  The program is built once and only its initial guess
+changes between restarts.  One candidate per restart, with SNOPT's outcome
 attached, so the records count SNOPT's false positives.
 """
 
@@ -56,8 +57,8 @@ def find_ik_restarts(wall: WallView, svc: Services, budget: Budget, rng: np.rand
     svc : Services
         The wall's services; the IK runs on ``svc.welded_scene(0.0)``.
     budget : Budget
-        Wall-clock budget; the harness stops asking for restarts once it
-        expires.
+        Wall-clock budget, checked before every restart; the harness also
+        stops asking for restarts once it expires.
     rng : numpy.random.Generator
         Source of the initial guesses.
     cfg : IkRestartsConfig
@@ -78,11 +79,13 @@ def find_ik_restarts(wall: WallView, svc: Services, budget: Budget, rng: np.rand
     opts.SetOption(SnoptSolver.id(), "Major iterations limit", int(cfg.major_iterations))
     solver = SnoptSolver()
     bound = cfg.bound_factor * wall.eps
+    ik = InverseKinematics(ik_scene.plant, ik_scene.plant_context)
+    ik.AddMinimumDistanceLowerBoundConstraint(float(bound), INFLUENCE_OFFSET)
+    prog = ik.prog()
     for k in range(cfg.K):
+        if budget.expired():
+            break
         q0_free = rng.uniform(lo, hi)
-        ik = InverseKinematics(ik_scene.plant, ik_scene.plant_context)
-        ik.AddMinimumDistanceLowerBoundConstraint(float(bound), INFLUENCE_OFFSET)
-        prog = ik.prog()
         guess = np.zeros(ik_scene.plant.num_positions())
         guess[idx] = q0_free
         prog.SetInitialGuess(ik.q(), guess)

@@ -77,7 +77,7 @@ def test_budget_stops_rrt_iris_and_kto():
     from planners.rrt_connect import _Segment
     from hitw.sequences import LETTER_POSES
     scene = _pillar_scene()
-    seg = _Segment(scene, lambda t: 0.0, scene.velocity_limits(), 0.01, np.random.default_rng(0))
+    seg = _Segment(scene, lambda q, t: in_collision(scene, q, 0.0), scene.velocity_limits(), 0.01, np.random.default_rng(0))
     qa, qb = scene.q_free(LETTER_POSES["I"]), scene.q_free(LETTER_POSES["L"])
     knots, n, status = seg.plan(qa, 0.0, qb, 6.0, 2000, deadline=time.perf_counter())
     assert (knots, n, status) == (None, 0, "timeout")

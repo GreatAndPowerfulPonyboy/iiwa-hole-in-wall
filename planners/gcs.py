@@ -19,7 +19,8 @@ t + 2 v delta_i, i.e. 2 t + d_i, centred on the arm), intersected with the
 tolerance box; R_j = IRIS region seeded at the midpoint of the adjacent
 configurations with the wall absent, required to contain both endpoints
 (containment_points).  Region build time and volume estimates are recorded
-separately from the GCS solve.  The IRIS algorithm is a config option
+separately from the GCS solve; the volume estimates are computed after the
+planner returns, off its clock (PlanOutcome.post_metrics).  The IRIS algorithm is a config option
 (IrisZo, IrisNp2 or the legacy IrisNp), and so is the window regions'
 configuration-space margin: eps-scaled by default (window_margin), or
 Drake's default 1e-2, which rejects the seed below eps of about 1 cm.
@@ -133,6 +134,7 @@ class GcsResult:
     region_build_time: float | None = None
     region_volume: dict | None = None
     extras: dict = field(default_factory=dict)
+    post_metrics: object | None = None      # () -> region_volume with the volume estimates
 
 
 # --- chain geometry ---------------------------------------------------------
@@ -382,10 +384,12 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
     Returns
     -------
     GcsResult
-        Status, the (q_free, y) trajectory (or None), region build time and
-        volumes.  A seed rejected by IRIS is a planner failure (status
-        infeasible, solution_result "iris_seed_failed"), with the build time
-        spent so far and the margins recorded.
+        Status, the (q_free, y) trajectory (or None), region build time,
+        region_volume holding the region metadata (margins, build times,
+        containment), and post_metrics, which adds `region_volume` estimates
+        for every region grown so far.  A seed rejected by IRIS is a planner
+        failure (status infeasible, solution_result "iris_seed_failed"), with
+        the build time spent so far recorded.
     """
     cfg = cfg or IrisGcsConfig()
     scene, seed = svc.scene, svc.drake_seed
@@ -395,17 +399,24 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
     volumes = {"windows": [], "transits": [], "window_build": [], "transit_build": [], "variant": variant,
                "window_margin": [window_margin(seq, i, margin) for i in range(seq.n_walls)],
                "transit_margin": DEFAULT_MARGIN, "margin_mode": margin if isinstance(margin, str) else "fixed"}
+    grown = {"windows": [], "transits": []}         # the HPolyhedron behind each metadata entry
+
+    def metrics() -> dict:
+        out = dict(volumes)
+        for kind in ("windows", "transits"):
+            out[kind] = [{**region_volume(region, seed), **meta} for region, meta in zip(grown[kind], volumes[kind])]
+        return out
 
     def failed(e: Exception, where: str) -> GcsResult:
         return GcsResult(status="infeasible", traj=None, solve_time=0.0, solution_result="iris_seed_failed",
-                         region_build_time=build, region_volume=volumes,
+                         region_build_time=build, region_volume=volumes, post_metrics=metrics,
                          extras={"error": f"{where}: {str(e)[:160]}", "cost": None})
 
     def expired(where: str) -> GcsResult | None:
         if deadline is None or time.perf_counter() < deadline:
             return None
         return GcsResult(status="timeout", traj=None, solve_time=0.0, solution_result="budget_expired",
-                         region_build_time=build, region_volume=volumes,
+                         region_build_time=build, region_volume=volumes, post_metrics=metrics,
                          extras={"error": f"budget expired after {where}", "cost": None})
 
     # transit regions: wall absent, must contain both endpoints
@@ -424,9 +435,9 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
             return failed(e, f"transit_{j}")
         build += dt
         q_transits.append(region)
-        vol = region_volume(region, seed)
-        vol["contains_endpoints"] = bool(region.PointInSet(a, ENDPOINT_TOL) and region.PointInSet(b, ENDPOINT_TOL))
-        volumes["transits"].append(vol)
+        grown["transits"].append(region)
+        volumes["transits"].append({"contains_endpoints": bool(region.PointInSet(a, ENDPOINT_TOL)
+                                                               and region.PointInSet(b, ENDPOINT_TOL))})
         volumes["transit_build"].append(dt)
         if (stop := expired(f"transit_{j}")) is not None:
             return stop
@@ -443,11 +454,10 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
             build += time.perf_counter() - t0
             return failed(e, f"window_{i + 1}")
         build += dt
-        vol = region_volume(region, seed)
-        vol["contains_q_star"] = bool(region.PointInSet(pts[i + 1]))
         box = tolerance_box(seq, scene, i)
-        vol["contains_tolerance_box"] = bool(box.ContainedIn(region))
-        volumes["windows"].append(vol)
+        grown["windows"].append(region)
+        volumes["windows"].append({"contains_q_star": bool(region.PointInSet(pts[i + 1])),
+                                   "contains_tolerance_box": bool(box.ContainedIn(region))})
         volumes["window_build"].append(dt)
         q_windows.append(region.Intersection(box))
         if (stop := expired(f"window_{i + 1}")) is not None:
@@ -456,6 +466,7 @@ def solve_iris_gcs(seq: Sequence, svc: Services, cfg: IrisGcsConfig | None = Non
                       max_rounded_paths=cfg.max_rounded_paths)
     res.region_build_time = build
     res.region_volume = volumes
+    res.post_metrics = metrics
     return res
 
 
@@ -466,7 +477,7 @@ def _outcome(res: GcsResult, seq: Sequence, scene: Scene) -> PlanOutcome:
     return PlanOutcome(status=res.status,
                        q_of_t=gcs_q_of_t(res.traj, scene, seq) if res.traj is not None else None,
                        solve_time=res.solve_time, region_build_time=res.region_build_time,
-                       region_volume=res.region_volume, extras=extras)
+                       region_volume=res.region_volume, post_metrics=res.post_metrics, extras=extras)
 
 
 @planner("gcs-box", task="connect", config=GcsBoxConfig, display_name="GCS (boxes)")

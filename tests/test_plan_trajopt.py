@@ -60,3 +60,87 @@ def test_recheck_catches_collision_and_window_miss():
     assert classify("success", rc3)[1] in ("collision_free_but_misses_window", "reported_feasible_but_collides")
     assert classify("iteration_limit", None) == ("iteration_limit", "timeout")
     assert classify("infeasible", None) == ("infeasible", "infeasible_reported")
+
+
+class _Failed:
+    def is_success(self):
+        return False
+
+    def get_solver_details(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(info=13)
+
+
+def _scripted_snopt(n_fail: int, delay: float = 0.0):
+    """A SnoptSolver stand-in that reports infeasible n_fail times, then solves for real."""
+    import time
+    from pydrake.all import SnoptSolver
+
+    class Scripted:
+        calls = 0
+
+        def __init__(self):
+            self.real = SnoptSolver()
+
+        def solver_id(self):
+            return self.real.solver_id()
+
+        def Solve(self, prog, guess, options):
+            Scripted.calls += 1
+            if Scripted.calls <= n_fail:
+                time.sleep(delay)
+                return _Failed()
+            return self.real.Solve(prog, guess, options)
+    return Scripted
+
+
+def test_kto_restarts_until_the_first_success():
+    import planners.kto as kto
+    from planners.kto import KtoConfig
+    assert KtoConfig().max_restarts == 10
+    seq = make_sequence([LETTER_POSES["L"]], beta=0.0, eps=0.02)
+    scene = make_scene(seq.walls, beta=0.0)
+    real = kto.SnoptSolver
+    kto.SnoptSolver = _scripted_snopt(2)
+    try:
+        res = plan_trajopt(seq, scene, np.random.default_rng(0), KtoConfig())
+    finally:
+        kto.SnoptSolver = real
+    assert res.status == "success" and res.attempts == 3, res
+    assert res.solver_info[:2] == [13, 13] and len(res.extras["evals_per_attempt"]) == 3
+
+
+def test_kto_checks_the_deadline_between_attempts():
+    import time
+    import planners.kto as kto
+    seq = make_sequence([LETTER_POSES["L"]], beta=0.0, eps=0.02)
+    scene = make_scene(seq.walls, beta=0.0)
+    real = kto.SnoptSolver
+    kto.SnoptSolver = _scripted_snopt(100, delay=0.2)
+    try:
+        res = plan_trajopt(seq, scene, np.random.default_rng(0), deadline=time.perf_counter() + 0.1)
+    finally:
+        kto.SnoptSolver = real
+    assert res.status == "timeout" and res.attempts == 1, res
+
+
+def test_kto_restart_guess_stays_inside_its_boxes():
+    from planners.kto import restart_warm_start
+    C0 = np.zeros((4, 6))
+    C0[3] = np.arange(6.0)                      # the wall row
+    arm_idx = [0, 1, 2]
+    lo, hi = np.full(3, -0.1), np.full(3, 0.1)
+    q_star, half = np.array([0.05, 0.0, -0.02]), 0.01
+    C = restart_warm_start(C0, arm_idx, lo, hi, [([2, 3], q_star - half, q_star + half)],
+                           np.random.default_rng(0), noise=1.0)
+    assert np.array_equal(C[3], C0[3])
+    assert np.all(C[arm_idx] >= lo[:, None]) and np.all(C[arm_idx] <= hi[:, None])
+    win = C[np.ix_(arm_idx, [2, 3])]
+    assert np.all(win >= (q_star - half)[:, None] - 1e-12) and np.all(win <= (q_star + half)[:, None] + 1e-12)
+    assert not np.allclose(C[arm_idx], C0[arm_idx])
+
+
+def test_kto_velocity_only_variant_resolves():
+    from hitw.harness import resolve
+    spec, cfg = resolve("kto[acceleration_bounds=false]")
+    assert cfg.acceleration_bounds is False and spec.config_label(cfg) == "kto[acceleration_bounds=false]"

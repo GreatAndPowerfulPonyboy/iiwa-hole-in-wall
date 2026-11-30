@@ -118,7 +118,7 @@ budget_from = "ik-restarts[K=2]"
         code, text = _run(["analyze", str(out)])
         assert code == 0 and (Path(d) / "x_find_summary.csv").exists()
         for body, words in (('[[run]]\nplanner = "kto"\ncolour = 1', "takes only"),
-                            ('[[run]]\nplanner = "kto"\n[[run]]\nplanner = "kto[retry=true]"', "both 'kto'"),
+                            ('[[run]]\nplanner = "kto"\n[[run]]\nplanner = "kto[max_restarts=10]"', "both 'kto'"),
                             ('[[run]]\nplanner = "uniform-sampling"\nbudget_from = "ik-restarts"', "not a find run")):
             toml.write_text(f'out = "{out}"\n[grid]\nseeds = "0"\nbetas = [0.0]\neps = [0.02]\nn_walls = [1]\n{body}\n')
             try:
@@ -130,9 +130,9 @@ budget_from = "ik-restarts[K=2]"
 
 def test_shipped_experiment_files_load():
     main_exp = load_experiment(ROOT / "experiments/main.toml")
-    assert len(main_exp["trials"]) == 12000 and set(main_exp["caps"]) == {
-        "kto", "gcs-box", "iris-gcs", "iris-gcs[iris=np2]", "rrt-connect"}
-    assert len(load_experiment(ROOT / "experiments/regression.toml")["trials"]) == 90
+    assert len(main_exp["trials"]) == 14400 and set(main_exp["caps"]) == {
+        "kto", "kto[acceleration_bounds=false]", "gcs-box", "iris-gcs", "iris-gcs[iris=np2]", "rrt-connect"}
+    assert len(load_experiment(ROOT / "experiments/regression.toml")["trials"]) == 100
     assert len(load_experiment(ROOT / "experiments/find.toml")["trials"]) == 240
 
 
