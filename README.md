@@ -226,26 +226,72 @@ are left out of success rates.
 
 ## Experiments and results
 
-- `experiments/main.toml`: the connect sweep (five runs x 100 seeds x 6 eps x
-  beta {0, 0.1} x {1, 2} walls, 12 000 trials, frozen budgets).
-- `experiments/find.toml`: the find task (10 seeds x 6 eps x 2 betas; uniform
-  sampling gets the IK restarts' time on the same wall).
-- `experiments/regression.toml`: every planner on a small grid, about 3 minutes.
+| file | what it runs |
+|---|---|
+| `experiments/pilot.toml` | the main connect planners on the full grid, 10 seeds: read it before sizing `main.toml` |
+| `experiments/main.toml` | the connect sweep: 8 runs, 100 seeds, 4 betas, 6 eps, {1, 2} walls, random poses, one 120 s budget; narrow its eps list to where the pilot's curves move |
+| `experiments/find.toml` | the find task: 30 seeds x 6 eps x 4 betas; uniform sampling gets the IK restarts' time on the same wall |
+| `experiments/beta_sweep.toml` | beta {0, 0.05, 0.1, 0.15} on shared base poses, connect and find |
+| `experiments/difficulty_study.toml` | 150 seeds at one (eps, beta), for the easy vs hard comparison, with two long-budget reference runs |
+| `experiments/regression.toml` | every run on a small grid, a few minutes |
 
 `python3 hitw sweep <file>` runs one (`--dry-run` prints the trial counts).
 Results are JSON lines, one per trial, appended as trials finish.  Rerunning
 a sweep skips trials already in its file.  Each record holds the problem, the
 outcome and its timing, the resolved config, and the planner file's path and
 SHA-256, along with the Drake version and the git commit.
-`python3 hitw analyze` prints and writes the tables (Wilson 95% intervals,
-exact McNemar tests between runs on shared seeds).
-`python3 scripts/figures.py <results files> --out figures/` draws the
-figures.
 
-Analysis reads only the current record format and names any record that
-predates it.  GCS
-uses Clarabel (MOSEK was unlicensed), so its timings are not comparable to
-published MOSEK numbers.
+**Problems.**  `pose_mode` picks the crossing poses: `"letter"` (the six
+letter poses) or `"random"` (sampled within the joint limits, clear of the
+floor and of the arm itself, each wall cuttable).  The letter poses give
+only 6 distinct 1-wall problems at beta = 0, so many seeds repeat a problem;
+the report sweeps use random poses.  A seed has the same base poses at every
+beta in {0, 0.05, 0.1, 0.15} and every eps up to 20 mm: the roll joints are
+beta times one offset vector, so sweeping beta only widens the out-of-plane
+freedom.  A find wall at beta > 0 is cut from that rolled pose.
+
+**Difficulty.**  Every record carries measures of its problem: wall box
+count, opening area, arm depth, eps / rho, the margin of q\* to the joint
+limits, and for connect the straight line's verdict (`linear_feasible`,
+`linear_min_distance`), `velocity_utilization` and `total_joint_travel`.
+`linear_feasible == False` is the non-trivial subset.  A problem where some
+transit needs more time than it has, even at full joint speed on the
+straight line, is `certified_infeasible`: no planner can solve it, the
+problem generator rejects it, and analysis leaves it out of success rates.
+A problem any run solved is `known_solvable`; success is reported over all
+problems and over the known-solvable ones.
+
+`python3 hitw analyze <file>` prints and writes the tables: Wilson 95%
+intervals, success over the non-trivial subset and the non-trivial fraction
+per (beta, eps, walls), exact McNemar tests between runs on shared seeds, a
+complementarity matrix (shared problems run A solved and run B did not), and
+an audit: trials whose closest pair at the re-check minimum involves
+`iiwa_link_0`, budget overruns per run, and the caveats below.
+`python3 scripts/figures.py <results files> --out figures/` draws the
+figures; its docstring lists them.
+
+`python3 hitw demo --planner linear rrt-connect kto --poses random --seed 0
+--beta 0 0.1 --eps 0.01 --n-walls 2 --out out/demo/` plans each combination,
+re-checks it and writes one self-contained Meshcat recording each, plus
+`out/demo/gallery.html`, which switches between them and shows each run's
+outcome.
+
+### Caveats
+
+- GCS uses Clarabel (MOSEK was unlicensed), so its timings are not
+  comparable to published MOSEK numbers.
+- The window tolerance is a 2-norm ball; kto, gcs-box and iris-gcs enforce
+  the inscribed box q\* ± tol / sqrt(n), which keeps 36.8% of the ball's
+  volume with 3 free joints (beta = 0) and 3.0% with 7.
+- iris-gcs grows its transit regions with the wall absent; transit
+  collisions are left to the re-check.
+- kto enforces the minimum distance at samples 0.1 s apart only.
+- rrt-connect times each edge at the maximum joint speed from its parent, a
+  greedy heuristic.
+- GCS paths (order 3) are C0: bounded velocity, not continuous velocity, so
+  their `peak_joint_accel` is set by the kinks and the 1 ms grid.
+- The re-check grades collisions and windows only, not joint velocity or
+  acceleration limits.
 
 ## Repository Layout
 

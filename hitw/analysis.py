@@ -5,16 +5,27 @@ two runs.  Success rates carry Wilson 95% intervals; paired comparisons
 across shared seeds use the exact McNemar test on the four paired outcome
 counts, and Wilcoxon signed-rank on planner time over jointly solved seeds.
 Figures are made outside the package (scripts/figures.py).
+
+A problem is (seed, beta, eps, n_walls, pose_mode); every run of a sweep
+faces the same problems.  Two facts about a problem bound what its failures
+mean: a problem flagged certified_infeasible has no solution within the
+speed limits and is left out of success rates, and a problem some run
+solved is known_solvable.  Success is reported over all counted problems
+and over the known-solvable ones; the rest are of unknown solvability.
+Fields added to the records over time are read with defaults, so older
+results files load.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Mapping
 
 import numpy as np
 import pandas as pd
 from scipy import stats
 
+from . import params
 from .harness import load_results
 
 
@@ -83,6 +94,96 @@ def check_rng_schemes(df: pd.DataFrame) -> None:
         raise ValueError(f"records with different rng_scheme in {list(mixed.index)}; analyse them separately")
 
 
+PROBLEM = ["seed", "beta", "eps", "n_walls", "pose_mode"]
+# Properties of the problem, not the run: identical on every record of a problem, so a
+# record that lacks them (a killed trial) takes them from another record of the problem.
+PROBLEM_FIELDS = ("wall_boxes", "opening_area", "open_fraction", "arm_depth", "eps_over_rho", "q_star_limit_margin",
+                  "linear_feasible", "linear_min_distance", "velocity_utilization", "total_joint_travel",
+                  "certified_infeasible")
+DEFAULTS = {"pose_mode": "letter", "collision_phase": None, "min_distance_pair": None, "planner_extras": None,
+            "region_build_time": np.nan, "budget_overrun": False, "peak_joint_accel": np.nan,
+            "n_collision_checks": np.nan, "solver_status": None, "t_min": np.nan, "delta": None,
+            "time_to_success": np.nan, "path_length": np.nan, "peak_joint_vel": np.nan, "n_evals": np.nan,
+            "min_signed_distance": np.nan, "failure_label": None, "solve_time": np.nan, "region_volume": None,
+            **{k: None for k in PROBLEM_FIELDS}}
+BUCKETS = ("success", "collides_transit", "collides_window", "misses_window", "iris_seed_or_endpoint_failed",
+           "infeasible_local_min", "iteration_limit", "timeout")
+REFERENCE_LABELS = ("rrt-connect[max_samples=200000]", "kto[max_restarts=40]")
+CAVEATS = """\
+- GCS solves use Clarabel (MOSEK was unlicensed); its timings are not comparable to published MOSEK numbers.
+- The window tolerance is a 2-norm ball of radius tol; kto, gcs-box and iris-gcs enforce the inscribed box
+  q* +/- tol / sqrt(n), which keeps 36.8% of the ball's volume with n = 3 free joints (beta = 0) and 3.0% with
+  n = 7 (beta > 0), so the window constraint tightens with beta beyond the ball itself.
+- iris-gcs transit regions are grown with the wall absent; transit collisions are left to the dense re-check.
+- kto enforces minimum distance only at samples 0.1 s apart; between samples the dense re-check is the arbiter.
+- rrt-connect times each edge at maximum joint speed from its parent (a greedy timing heuristic).
+- GCS (order 3) paths are C0: velocity is bounded but not continuous, so peak_joint_accel is set by the kinks.
+- The re-check grades collisions and windows only; joint velocity and acceleration limits are not graded.
+"""
+
+
+def _field(r, name):
+    v = r.get(name) if isinstance(r, Mapping) else getattr(r, name, None)
+    return None if v is None or (isinstance(v, float) and np.isnan(v)) else v
+
+
+def _solution_result(r) -> str | None:
+    extras = _field(r, "planner_extras")
+    return extras.get("solution_result") if isinstance(extras, dict) else None
+
+
+def failure_bucket(r) -> str | None:
+    """Return the one failure bucket of a connect record (see BUCKETS); None for "unsupported".
+
+    Collisions are split by `collision_phase`; a record without it is placed
+    by its t_min against its windows, and as a transit collision when it has
+    neither.
+    """
+    status, label = _field(r, "status"), _field(r, "failure_label")
+    if status == "unsupported":
+        return None
+    if status == "success":
+        return "success"
+    if _field(r, "solver_status") == "iteration_limit" or status == "iteration_limit":
+        return "iteration_limit"
+    if status == "timeout" or label == "timeout" or _solution_result(r) == "budget_expired":
+        return "timeout"
+    if _solution_result(r) in ("iris_seed_failed", "endpoint_not_in_region"):
+        return "iris_seed_or_endpoint_failed"
+    if label == "collision_free_but_misses_window":
+        return "misses_window"
+    if label == "reported_feasible_but_collides":
+        phase = _field(r, "collision_phase")
+        if phase is None:
+            t, deltas = _field(r, "t_min"), _field(r, "delta")
+            if t is not None and deltas:
+                phase = "window" if any(abs(t - (params.T_FIRST + i * params.WINDOW_SPACING)) <= d
+                                        for i, d in enumerate(deltas)) else "transit"
+        return "collides_window" if phase == "window" else "collides_transit"
+    return "infeasible_local_min"
+
+
+def failure_buckets(df: pd.DataFrame) -> pd.Series:
+    """Return `failure_bucket` of every row of a connect frame."""
+    return pd.Series([failure_bucket(r) for r in df.to_dict("records")], index=df.index, dtype=object)
+
+
+def _share_problem_fields(df: pd.DataFrame) -> pd.DataFrame:
+    for col in PROBLEM_FIELDS:
+        known = {}
+        for key, v in zip(df[PROBLEM].itertuples(index=False, name=None), df[col]):
+            if key not in known and v is not None and not (isinstance(v, float) and np.isnan(v)):
+                known[key] = v
+        df[col] = [known.get(key) for key in df[PROBLEM].itertuples(index=False, name=None)]
+    return df
+
+
+def _add_known_solvable(df: pd.DataFrame) -> pd.DataFrame:
+    solved = set(df.loc[df["status"] == "success", PROBLEM].itertuples(index=False, name=None))
+    df["known_solvable"] = [k in solved for k in df[PROBLEM].itertuples(index=False, name=None)]
+    return df
+
+
 def results_frame(path: str | Path) -> pd.DataFrame:
     """Load the connect-task records of a results file.
 
@@ -94,7 +195,10 @@ def results_frame(path: str | Path) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        One row per record, with a boolean ``success`` column.
+        One row per record, with every field of `DEFAULTS` (filled for
+        records written before it existed), the problem fields shared across
+        each problem's records, and boolean ``success`` and
+        ``known_solvable`` columns.
 
     Raises
     ------
@@ -102,16 +206,28 @@ def results_frame(path: str | Path) -> pd.DataFrame:
         If a (method, config_label) mixes rng schemes, or a record is not in
         the current format.
     """
-    df = pd.DataFrame([r for r in load_results(path) if r["task"] == "connect"])
+    return connect_frame([r for r in load_results(path) if r["task"] == "connect"])
+
+
+def connect_frame(records: list[dict]) -> pd.DataFrame:
+    """Build the frame of `results_frame` from connect records."""
+    df = pd.DataFrame([{**DEFAULTS, **r} for r in records])
     if len(df):
         df["success"] = df["status"] == "success"
         check_rng_schemes(df)
+        df = _add_known_solvable(_share_problem_fields(df))
     return df
 
 
 def supported(df: pd.DataFrame) -> pd.DataFrame:
     """Return the trials whose planner handles their beta (status not "unsupported")."""
     return df[df["status"] != "unsupported"] if len(df) else df
+
+
+def counted(df: pd.DataFrame) -> pd.DataFrame:
+    """Return the trials that count in success rates: supported, on problems not certified infeasible."""
+    df = supported(df)
+    return df[df["certified_infeasible"] != True] if len(df) else df  # noqa: E712 (None and NaN count)
 
 
 def summarize(df: pd.DataFrame) -> pd.DataFrame:
@@ -125,27 +241,38 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        n, successes k, Wilson interval (p, lo, hi), solve time median and
-        p95 over successes, evaluations median, smallest re-check distance,
-        and one ``fail_<label>`` count column per failure label.
-        "unsupported" trials are not in n; they are counted in
-        n_unsupported.
+        n, successes k, Wilson interval (p, lo, hi), the same over the
+        known-solvable problems (n_solvable, p_solvable, lo_solvable,
+        hi_solvable), solve time median and p95 over successes, evaluations
+        median, smallest re-check distance, and one ``fail_<label>`` count
+        column per failure label.  "unsupported" trials and trials on
+        certified-infeasible problems are not in n; they are counted in
+        n_unsupported and n_certified_infeasible.  Empty when `df` is.
     """
     out = []
-    for (m, c, b, w, e), g_all in df.groupby(["method", "config_label", "beta", "n_walls", "eps"]):
-        g = supported(g_all)
+    if not len(df):
+        return pd.DataFrame(columns=["method", "config_label", "display", "pose_mode", "beta", "n_walls", "eps",
+                                     "n", "k", "p", "lo", "hi"])
+    for (m, c, pm, b, w, e), g_all in df.groupby(["method", "config_label", "pose_mode", "beta", "n_walls", "eps"]):
+        g = counted(g_all)
         k, n = int(g["success"].sum()), len(g)
         p, lo, hi = wilson(k, n)
+        solv = g[g["known_solvable"]]
+        ps, los, his = wilson(int(solv["success"].sum()), len(solv))
         ok = g[g["success"]]["solve_time"]
         labels = g["failure_label"].value_counts(dropna=True).to_dict()
-        out.append({"method": m, "config_label": c, "display": display_label(m, c), "beta": b, "n_walls": w,
-                    "eps": e, "n": n, "k": k, "p": p, "lo": lo, "hi": hi, "n_unsupported": len(g_all) - n,
+        out.append({"method": m, "config_label": c, "display": display_label(m, c), "pose_mode": pm, "beta": b,
+                    "n_walls": w, "eps": e, "n": n, "k": k, "p": p, "lo": lo, "hi": hi,
+                    "n_solvable": len(solv), "p_solvable": ps, "lo_solvable": los, "hi_solvable": his,
+                    "n_unsupported": len(g_all) - len(supported(g_all)),
+                    "n_certified_infeasible": len(supported(g_all)) - n,
                     "solve_median": float(ok.median()) if len(ok) else np.nan,
                     "solve_p95": float(ok.quantile(0.95)) if len(ok) else np.nan,
                     "evals_median": float(g[g["success"]]["n_evals"].median()) if len(ok) else np.nan,
                     "min_d_min": float(g["min_signed_distance"].dropna().min()) if g["min_signed_distance"].notna().any() else np.nan,
                     **{f"fail_{lab}": cnt for lab, cnt in labels.items()}})
-    return pd.DataFrame(out).sort_values(["config_label", "beta", "n_walls", "eps"], ascending=[True, True, True, False])
+    return pd.DataFrame(out).sort_values(["config_label", "pose_mode", "beta", "n_walls", "eps"],
+                                         ascending=[True, True, True, True, False])
 
 
 def mcnemar_exact(both: int, only_a: int, only_b: int, neither: int) -> float:
@@ -181,11 +308,11 @@ def paired_table(df: pd.DataFrame, labels: list[str] | None = None) -> pd.DataFr
         Wilcoxon signed-rank p on planner time over jointly solved seeds
         (NaN with fewer than 5).
     """
-    df = supported(df).copy()
+    df = counted(df).copy()
     df["planner_time"] = planner_time(df)
     labels = labels or sorted(df["config_label"].unique())
     rows = []
-    for (b, w, e), sel in df.groupby(["beta", "n_walls", "eps"]):
+    for (pm, b, w, e), sel in df.groupby(["pose_mode", "beta", "n_walls", "eps"]):
         for i, a in enumerate(labels):
             for c in labels[i + 1:]:
                 sa = sel[sel["config_label"] == a].set_index("seed")
@@ -202,7 +329,7 @@ def paired_table(df: pd.DataFrame, labels: list[str] | None = None) -> pd.DataFr
                     w_p = float(stats.wilcoxon(ta, tc).pvalue)
                 else:
                     w_p = np.nan
-                rows.append({"beta": b, "n_walls": w, "eps": e, "A": a, "B": c, "n": len(seeds),
+                rows.append({"pose_mode": pm, "beta": b, "n_walls": w, "eps": e, "A": a, "B": c, "n": len(seeds),
                              "both": both, "only_A": only_a, "only_B": only_c, "neither": neither,
                              "p_mcnemar": mcnemar_exact(both, only_a, only_c, neither),
                              "n_joint": len(joint),
@@ -238,7 +365,9 @@ def find_frame(path: str | Path) -> pd.DataFrame:
             continue
         d = r.get("detail", {})          # converted records keep the finder's own summary here
         rows.append({"method": r["method"], "config_label": r["config_label"], "rng_scheme": r["rng_scheme"],
-                     "seed": r["seed"], "beta": r["beta"], "eps": r["eps"], "sequence": r["sequence"][0],
+                     "seed": r["seed"], "beta": r["beta"], "eps": r["eps"], "pose_mode": r.get("pose_mode", "letter"),
+                     "sequence": r["sequence"][0], "opening_area": r.get("opening_area"),
+                     "eps_over_rho": r.get("eps_over_rho"),
                      "q_star_valid": r["q_star_valid"], "K": r["planner_config"].get("K"),
                      "n_attempts": r["n_attempts"], "n_valid": r["n_valid"], "search_time": r["search_time"],
                      "time_to_first_valid": r["time_to_first_valid"], "budget": r["budget"],
@@ -285,3 +414,158 @@ def summarize_find(df: pd.DataFrame) -> pd.DataFrame:
                     "budget_median": float(g["budget"].median()) if g["budget"].notna().any() else np.nan,
                     "attempts_per_s": float(g["attempts_per_s"].median()) if g["attempts_per_s"].notna().any() else np.nan})
     return pd.DataFrame(out).sort_values(["config_label", "beta", "eps"], ascending=[True, True, False])
+
+
+def nontrivial_fraction(df: pd.DataFrame) -> pd.DataFrame:
+    """Count the problems the straight-line planner does not solve, per (pose_mode, beta, eps, n_walls).
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        From `results_frame`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        problems; nontrivial (linear_feasible False); fraction of the
+        problems with a known linear_feasible that are nontrivial (NaN when
+        none is known); unknown, the nontrivial problems no run solved.
+    """
+    if not len(df):
+        return pd.DataFrame(columns=["pose_mode", "beta", "eps", "n_walls", "problems", "nontrivial", "fraction",
+                                     "unknown"])
+    probs = counted(df).drop_duplicates(PROBLEM)
+    out = []
+    for (pm, b, e, w), g in probs.groupby(["pose_mode", "beta", "eps", "n_walls"]):
+        known = g[g["linear_feasible"].notna()]
+        hard = known[known["linear_feasible"] == False]  # noqa: E712
+        out.append({"pose_mode": pm, "beta": b, "eps": e, "n_walls": w, "problems": len(g), "nontrivial": len(hard),
+                    "fraction": len(hard) / len(known) if len(known) else np.nan,
+                    "unknown": int((~hard["known_solvable"]).sum())})
+    return pd.DataFrame(out)
+
+
+def common_solved(df: pd.DataFrame, labels: list[str]) -> tuple[pd.DataFrame, int, int]:
+    """Restrict to the problems every run in `labels` solved, for comparisons free of survivorship bias.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        From `results_frame`.
+    labels : list of str
+        Config labels to compare.
+
+    Returns
+    -------
+    common : pandas.DataFrame
+        The rows of `labels` on the problems all of them solved.
+    n_common : int
+        Problems all of them solved.
+    n_shared : int
+        Problems all of them were run on (and counted).
+    """
+    df = counted(df)
+    df = df[df["config_label"].isin(labels)]
+    def keys(g):
+        return set(g[PROBLEM].itertuples(index=False, name=None))
+    shared = set.intersection(*(keys(df[df["config_label"] == lab]) for lab in labels)) if labels else set()
+    solved = set.intersection(*(keys(df[(df["config_label"] == lab) & df["success"]]) for lab in labels)) & shared \
+        if labels else set()
+    rows = [k in solved for k in df[PROBLEM].itertuples(index=False, name=None)]
+    return df[rows], len(solved), len(shared)
+
+
+def complementarity(df: pd.DataFrame, labels: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Count, for every ordered pair of runs, the shared problems the first solved and the second did not.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        From `results_frame`.
+    labels : list of str, optional
+        Config labels; None means every run.
+
+    Returns
+    -------
+    counts : pandas.DataFrame
+        ``counts.loc[A, B]``: problems both ran on that A solved and B did not.
+    percent : pandas.DataFrame
+        The same as a percentage of the problems both ran on (NaN on the
+        diagonal and for pairs with none in common).
+    """
+    df = counted(df)
+    labels = labels or sorted(df["config_label"].unique())
+    outcome = {lab: dict(zip(g[PROBLEM].itertuples(index=False, name=None), g["success"]))
+               for lab, g in df.groupby("config_label") if lab in labels}
+    counts = pd.DataFrame(0, index=labels, columns=labels, dtype=int)
+    percent = pd.DataFrame(np.nan, index=labels, columns=labels)
+    for a in labels:
+        for b in labels:
+            if a == b:
+                continue
+            shared = set(outcome.get(a, {})) & set(outcome.get(b, {}))
+            n = sum(outcome[a][k] and not outcome[b][k] for k in shared)
+            counts.loc[a, b] = n
+            percent.loc[a, b] = 100.0 * n / len(shared) if shared else np.nan
+    return counts, percent
+
+
+def audit(df: pd.DataFrame) -> dict:
+    """Checks to read before trusting a results file.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        From `results_frame`.
+
+    Returns
+    -------
+    dict
+        ``link0``: per run with any, the trials whose closest pair at the
+        re-check minimum involves iiwa_link_0 (n_link0) and how many of those
+        failed (n_link0_failed): link_0 is anchored to the world, so it is
+        checked against the wall on the grading scene but not in the welded
+        and swept scenes planners may use.  ``overruns``: budget_overrun count
+        per run.  ``caveats``: known limits of the comparison (`CAVEATS`).
+    """
+    rows = []
+    for lab, g in df.groupby("config_label") if len(df) else []:
+        hit = g["min_distance_pair"].map(lambda p: isinstance(p, list) and "iiwa_link_0" in p)
+        if hit.any():
+            rows.append({"config_label": lab, "n_link0": int(hit.sum()), "n_link0_failed": int((hit & ~g["success"]).sum())})
+    overruns = (df.groupby("config_label")["budget_overrun"].apply(lambda s: int(s.fillna(False).astype(bool).sum()))
+                .reset_index() if len(df) else pd.DataFrame(columns=["config_label", "budget_overrun"]))
+    return {"link0": pd.DataFrame(rows, columns=["config_label", "n_link0", "n_link0_failed"]),
+            "overruns": overruns, "caveats": CAVEATS}
+
+
+def km_ecdf(times: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Kaplan-Meier estimate of the fraction solved by each time, with right-censoring.
+
+    Parameters
+    ----------
+    times : ndarray
+        Time of the first success, or of the end of the search for a trial
+        that found none.
+    observed : ndarray of bool
+        True where the trial succeeded at `times`, False where it was cut
+        off there.
+
+    Returns
+    -------
+    t : ndarray
+        The distinct success times, increasing.
+    solved : ndarray
+        Estimated fraction solved by each of them.
+    """
+    times, observed = np.asarray(times, dtype=float), np.asarray(observed, dtype=bool)
+    order = np.argsort(times, kind="stable")
+    times, observed = times[order], observed[order]
+    t_out, f_out, surv = [], [], 1.0
+    for t in np.unique(times[observed]):
+        at_risk = int((times >= t).sum())
+        events = int(((times == t) & observed).sum())
+        surv *= 1.0 - events / at_risk
+        t_out.append(float(t))
+        f_out.append(1.0 - surv)
+    return np.array(t_out), np.array(f_out)

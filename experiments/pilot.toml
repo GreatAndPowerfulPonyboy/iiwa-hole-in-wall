@@ -1,0 +1,36 @@
+# A small run of the main connect planners on the full grid, read before sizing
+# main.toml: where along eps the success curves move, the fraction of non-trivial
+# problems and how many of those no run solves, and how long trials take.
+#
+# Run:  python3 hitw sweep experiments/pilot.toml
+
+out = "results/pilot.jsonl"
+workers = 6
+startup_grace = 30.0
+
+[grid]
+seeds = "0-9"
+betas = [0.0, 0.05, 0.1, 0.15]
+eps = [0.02, 0.012619146889603867, 0.007962143411069949, 0.00502377286301916, 0.0031697863849222286, 0.002]
+n_walls = [1, 2]
+pose_mode = "random"
+
+[[run]]
+planner = "linear"
+cap = 120.0
+
+[[run]]
+planner = "kto"
+cap = 120.0
+
+[[run]]
+planner = "gcs-box"
+cap = 120.0
+
+[[run]]
+planner = "iris-gcs"
+cap = 120.0
+
+[[run]]
+planner = "rrt-connect"
+cap = 120.0

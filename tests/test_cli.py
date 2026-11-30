@@ -130,10 +130,14 @@ budget_from = "ik-restarts[K=2]"
 
 def test_shipped_experiment_files_load():
     main_exp = load_experiment(ROOT / "experiments/main.toml")
-    assert len(main_exp["trials"]) == 14400 and set(main_exp["caps"]) == {
-        "kto", "kto[acceleration_bounds=false]", "gcs-box", "iris-gcs", "iris-gcs[iris=np2]", "rrt-connect"}
-    assert len(load_experiment(ROOT / "experiments/regression.toml")["trials"]) == 100
-    assert len(load_experiment(ROOT / "experiments/find.toml")["trials"]) == 240
+    assert len(main_exp["trials"]) == 35040 and set(main_exp["caps"]) == {
+        "linear", "kto", "kto[acceleration_bounds=false]", "gcs-box", "iris-gcs", "iris-gcs[iris=np2]",
+        "iris-gcs[margin=default]", "rrt-connect"}
+    assert set(main_exp["caps"].values()) == {120.0} and {t.pose_mode for t in main_exp["trials"]} == {"random"}
+    assert len(load_experiment(ROOT / "experiments/regression.toml")["trials"]) == 110
+    assert len(load_experiment(ROOT / "experiments/find.toml")["trials"]) == 1440
+    for name in ("pilot", "beta_sweep", "difficulty_study"):
+        assert load_experiment(ROOT / f"experiments/{name}.toml")["trials"]
 
 
 def test_python3_hitw_runs_the_command_line():
@@ -160,3 +164,31 @@ def test_pose_mode_in_experiment_files_and_grid():
         exp = load_experiment(toml)
     modes = {t.config_label: t.pose_mode for t in exp["trials"]}
     assert modes == {"linear": "random", "gcs-box": "letter"}, modes
+
+
+def test_demo_combinations_and_gallery_page():
+    from hitw.cli import build_parser, demo_runs
+    from hitw.viz import write_gallery
+    args = build_parser().parse_args(["demo", "--planner", "linear", "kto", "--beta", "0", "0.1", "--eps", "0.01",
+                                      "--n-walls", "2", "--poses", "random", "--out", "x"])
+    assert demo_runs(args) == [("linear", 0.0, 0.01), ("linear", 0.1, 0.01), ("kto", 0.0, 0.01), ("kto", 0.1, 0.01)]
+    assert args.walls == 2 and args.poses == "random"
+    one = build_parser().parse_args(["demo", "--planner", "linear", "kto", "--html", "x.html"])
+    try:
+        demo_runs(one)
+        raise AssertionError("--html with two combinations must be refused")
+    except SystemExit as e:
+        assert "--out" in str(e)
+    for bad in (["--planner", "ik-restarts"],):
+        try:
+            demo_runs(build_parser().parse_args(["demo", *bad]))
+            raise AssertionError("a find planner must be refused")
+        except SystemExit as e:
+            assert "connect" in str(e)
+    with tempfile.TemporaryDirectory() as d:
+        page = write_gallery(d, [{"planner": "kto", "beta": 0.0, "eps": 0.01, "file": "kto_b0.html",
+                                  "meta": {"status": "success", "beta": 0.0}},
+                                 {"planner": "linear", "beta": 0.0, "eps": 0.01, "file": None,
+                                  "meta": {"status": "infeasible", "note": "</script>"}}])
+        html = page.read_text()
+    assert "kto_b0.html" in html and "collision_phase" in html and "</script>\"" not in html

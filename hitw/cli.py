@@ -260,10 +260,11 @@ def load_planner_sources(path: Path) -> None:
                 print(f"note: could not import {file} for its display name ({type(e).__name__}: {e})")
 
 def cmd_analyze(args) -> int:
-    """Print and write the summary tables of a results file."""
+    """Print and write the summary tables and the audit of a results file."""
     import pandas as pd
 
-    from .analysis import find_frame, paired_table, results_frame, summarize, summarize_find
+    from .analysis import (audit, complementarity, find_frame, nontrivial_fraction, paired_table, results_frame,
+                           summarize, summarize_find)
     path = Path(args.results)
     load_planner_sources(path)
     out = Path(args.out) if args.out else path.parent
@@ -271,15 +272,35 @@ def cmd_analyze(args) -> int:
     written = []
     pd.set_option("display.width", 220)
     pd.set_option("display.max_columns", 30)
+    fmt = {"index": False, "float_format": lambda v: f"{v:.3g}"}
     df = results_frame(path)
     if len(df):
         summ = summarize(df)
-        cols = ["display", "beta", "n_walls", "eps", "n", "k", "p", "lo", "hi", "solve_median", "min_d_min",
-                "n_unsupported"]
-        print(summ[cols].to_string(index=False, float_format=lambda v: f"{v:.3g}"))
-        written += [out / f"{path.stem}_summary.csv", out / f"{path.stem}_paired.csv"]
-        summ.to_csv(written[-2], index=False)
-        paired_table(df).to_csv(written[-1], index=False)
+        cols = ["display", "pose_mode", "beta", "n_walls", "eps", "n", "k", "p", "lo", "hi", "n_solvable",
+                "p_solvable", "solve_median", "min_d_min", "n_unsupported", "n_certified_infeasible"]
+        print("all counted problems:")
+        print(summ[cols].to_string(**fmt))
+        hard = summarize(df[df["linear_feasible"] == False])  # noqa: E712
+        frac = nontrivial_fraction(df)
+        print("\nnon-trivial problems (the straight line fails the re-check):")
+        print(hard[cols].to_string(**fmt) if len(hard) else "  none with a known linear_feasible")
+        print("\nfraction of problems that are non-trivial, and how many of those no run solved:")
+        print(frac.to_string(**fmt))
+        counts, pct = complementarity(df)
+        written += [out / f"{path.stem}_{name}.csv" for name in
+                    ("summary", "summary_nontrivial", "nontrivial_fraction", "paired", "complementarity")]
+        summ.to_csv(written[-5], index=False)
+        hard.to_csv(written[-4], index=False)
+        frac.to_csv(written[-3], index=False)
+        paired_table(df).to_csv(written[-2], index=False)
+        pct.to_csv(written[-1])
+        a = audit(df)
+        print("\naudit:")
+        print("  closest pair at the re-check minimum involves iiwa_link_0 (checked only on the grading scene):")
+        print(a["link0"].to_string(**fmt) if len(a["link0"]) else "    none")
+        print("  budget overruns per run:")
+        print(a["overruns"].to_string(**fmt))
+        print("  caveats:\n" + "\n".join("    " + line for line in a["caveats"].splitlines()))
     fd = find_frame(path)
     if len(fd):
         fs = summarize_find(fd)
@@ -296,41 +317,86 @@ def cmd_analyze(args) -> int:
 
 # --- demo ---------------------------------------------------------------------
 
-def cmd_demo(args) -> int:
-    """Plan one connect problem, re-check it densely and play it in Meshcat."""
+def demo_runs(args) -> list[tuple[str, float, float]]:
+    """Return the (planner, beta, eps) combinations a demo plays, checking that each planner is a connector.
+
+    Raises
+    ------
+    SystemExit
+        If a planner is a find planner, or --html is given for more than one
+        combination (use --out for a gallery).
+    """
+    from .harness import resolve
+    for ref in args.planner:
+        spec, _ = resolve(ref, parse_options(args.config))
+        if spec.task != "connect":
+            raise SystemExit(f"{spec.id} is a {spec.task} planner; demo plays connect planners")
+    runs = [(ref, float(b), float(e)) for ref in args.planner for b in args.beta for e in args.eps]
+    if args.html and len(runs) > 1:
+        raise SystemExit(f"--html writes one recording; {len(runs)} combinations need --out DIR for a gallery")
+    return runs
+
+
+def _demo_one(ref: str, beta: float, eps: float, args, html_path: Path | None) -> dict:
+    """Plan, re-check and record one combination; return the gallery entry."""
     from . import viz
     from .evaluate import classify, recheck
-    from .harness import plan_with, resolve, trial_sequence
+    from .harness import linear_difficulty, plan_with, resolve, sequence_difficulty, trial_sequence
     from .scene import make_scene
-    spec, cfg = resolve(args.planner, parse_options(args.config))
-    if spec.task != "connect":
-        raise SystemExit(f"{spec.id} is a {spec.task} planner; demo plays connect planners")
-    if viz.HEADLESS:
-        raise SystemExit("HEADLESS is set; unset it to start Meshcat")
-    seq = trial_sequence(args.seed, args.beta, args.eps, args.walls)
+    spec, cfg = resolve(ref, parse_options(args.config))
+    label = spec.config_label(cfg)
+    seq = trial_sequence(args.seed, beta, eps, args.walls, args.poses)
     if seq is None:
-        raise SystemExit("no transit-feasible problem for this seed")
-    scene = make_scene(seq.walls, beta=args.beta)
-    print(f"{spec.config_label(cfg)} on seed {args.seed}: poses {[c.name for c in seq.crossings]}, "
-          f"beta {args.beta:g}, eps {1e3 * args.eps:g} mm, T = {seq.T:g} s")
-    out = plan_with(args.planner, seq, scene, args.seed, parse_options(args.config))
+        print(f"{label}: no acceptable problem for seed {args.seed} at beta {beta:g}")
+        return {"planner": label, "beta": beta, "eps": eps, "file": None, "meta": {"status": "no problem"}}
+    scene = make_scene(seq.walls, beta=beta)
+    print(f"{label} on seed {args.seed}: poses {[c.name for c in seq.crossings]} ({args.poses}), "
+          f"beta {beta:g}, eps {1e3 * eps:g} mm, T = {seq.T:g} s")
+    out = plan_with(ref, seq, scene, args.seed, parse_options(args.config))
     rc = recheck(out.q_of_t, seq, scene) if out.q_of_t is not None else None
-    status, label = classify(out.status, rc)
+    status, failure = classify(out.status, rc)
     print(f"  planner: {out.status}, solve {out.solve_time:.2f} s; dense re-check: {status}"
-          + (f" ({label})" if label else "")
+          + (f" ({failure})" if failure else "")
           + (f", min distance {1e3 * rc.min_signed_distance:+.2f} mm at t = {rc.t_min:.2f} s" if rc else ""))
+    meta = {"status": status, "failure_label": failure, "collision_phase": rc.collision_phase if rc else None,
+            "solve_time": out.solve_time, "min_signed_distance": rc.min_signed_distance if rc else None,
+            "peak_joint_accel": rc.peak_joint_accel if rc else None, "beta": beta, "eps": eps,
+            "pose_mode": args.poses, "velocity_utilization": sequence_difficulty(seq)["velocity_utilization"],
+            "linear_feasible": linear_difficulty(seq, scene, 1e-3)["linear_feasible"]}
+    entry = {"planner": label, "beta": beta, "eps": eps, "file": None, "meta": meta}
     if out.q_of_t is None:
         print("  no trajectory to play")
-        return 1
-    meshcat = viz.get_meshcat()
+        return entry
     viz.reset_meshcat()
-    vis = make_scene(seq.walls, beta=args.beta, meshcat=meshcat)
-    path = viz.play(vis, out.q_of_t, seq.wall_y_of_t(), seq.T, fps=args.fps, html_path=args.html)
+    vis = make_scene(seq.walls, beta=beta, meshcat=viz.get_meshcat())
+    path = viz.play(vis, out.q_of_t, seq.wall_y_of_t(), seq.T, fps=args.fps, html_path=html_path)
     if path:
         print(f"  recording: {path} ({path.stat().st_size / 1e6:.1f} MB)")
+        entry["file"] = path.name
+    return entry
+
+
+def cmd_demo(args) -> int:
+    """Plan connect problems, re-check them densely and play them in Meshcat, optionally as a gallery."""
+    from . import viz
+    runs = demo_runs(args)
+    if viz.HEADLESS:
+        raise SystemExit("HEADLESS is set; unset it to start Meshcat")
+    out_dir = Path(args.out) if args.out else None
+    entries = []
+    for ref, beta, eps in runs:
+        html = None
+        if out_dir is not None:
+            stem = ref.replace("[", "_").replace("]", "").replace("=", "-").replace(",", "_").replace(":", "_")
+            html = out_dir / f"{Path(stem).name}_b{beta:g}_e{1e3 * eps:g}mm.html"
+        elif args.html:
+            html = Path(args.html)
+        entries.append(_demo_one(ref, beta, eps, args, html))
+    if out_dir is not None:
+        print(f"gallery: {viz.write_gallery(out_dir, entries)}")
     if args.keep_open:
         viz.keep_open()
-    return 0
+    return 0 if any(e["file"] or not (out_dir or args.html) for e in entries) else 1
 
 
 # --- parser -------------------------------------------------------------------
@@ -380,15 +446,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="directory for the CSV tables (default: beside the file)")
     p.set_defaults(func=cmd_analyze)
 
-    p = sub.add_parser("demo", help="plan one connect problem and play it in Meshcat")
-    p.add_argument("--planner", required=True, help=ref_help)
-    p.add_argument("--config", nargs="*", metavar="KEY=VALUE")
+    p = sub.add_parser("demo", help="plan connect problems and play them in Meshcat, optionally as a gallery")
+    p.add_argument("--planner", nargs="+", required=True, help=ref_help + "; several give one recording each")
+    p.add_argument("--config", nargs="*", metavar="KEY=VALUE", help="options applied to every planner")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--beta", type=float, default=0.0)
-    p.add_argument("--eps", type=float, default=0.01)
-    p.add_argument("--walls", type=int, default=1)
+    p.add_argument("--beta", nargs="+", type=float, default=[0.0])
+    p.add_argument("--eps", nargs="+", type=float, default=[0.01], help="clearance, m")
+    p.add_argument("--n-walls", "--walls", dest="walls", type=int, default=1)
+    p.add_argument("--poses", choices=("letter", "random"), default="letter")
     p.add_argument("--fps", type=float, default=30.0)
-    p.add_argument("--html", default=None, help="also write the recording as self-contained HTML")
+    p.add_argument("--html", default=None, help="write the one recording as self-contained HTML")
+    p.add_argument("--out", default=None,
+                   help="directory for one self-contained recording per combination and gallery.html")
     p.add_argument("--keep-open", action="store_true", help="wait for Enter before exiting")
     p.set_defaults(func=cmd_demo)
     return ap

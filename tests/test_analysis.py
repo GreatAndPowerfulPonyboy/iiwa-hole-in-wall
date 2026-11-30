@@ -94,3 +94,131 @@ def test_find_summary():
         assert abs(ik["p_within_K"] - (1 - (1 - 0.05) ** 10)) < 1e-12
         us = s[(s["method"] == "uniform-sampling") & (s["eps"] == 0.02)].iloc[0]
         assert us["valid"] == 0 and abs(us["upper95"] - 3 / 4000) < 1e-15 and us["budget_median"] == 1.0
+
+
+def _rec(label, seed, status="success", *, eps=0.01, beta=0.0, n_walls=1, **kw):
+    method = label.split("[")[0]
+    r = {"task": "connect", "method": method, "config_label": label, "planner_config": {}, "rng_scheme": "v2",
+         "seed": seed, "beta": beta, "eps": eps, "n_walls": n_walls, "pose_mode": "random", "status": status,
+         "failure_label": None, "solver_status": status, "solve_time": 1.0 + seed, "planner_extras": {}}
+    r.update(kw)
+    return r
+
+
+def _frame(records):
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "r.jsonl"
+        for r in records:
+            append_result(p, r)
+        return results_frame(p)
+
+
+def test_old_records_go_through_every_analysis():
+    from hitw.analysis import audit, common_solved, complementarity, failure_buckets, nontrivial_fraction
+    df = _frame([_fake("kto", s, 0.02, ok=s < 2) for s in range(4)] + [_fake("gcs-box", s, 0.02, ok=s < 3)
+                                                                         for s in range(4)])
+    assert set(df["pose_mode"]) == {"letter"} and not df["known_solvable"].isna().any()
+    assert set(failure_buckets(df)) <= {"success", "collides_transit", "collides_window"}
+    assert len(summarize(df)) == 2
+    assert len(summarize(df[df["linear_feasible"] == False])) == 0                    # empty subset, no crash
+    assert len(nontrivial_fraction(df)) == 1
+    sub, n_common, n_shared = common_solved(df, ["kto", "gcs-box"])
+    assert (n_common, n_shared) == (2, 4) and set(sub["seed"]) == {0, 1}
+    counts, _ = complementarity(df)
+    assert counts.loc["gcs-box", "kto"] == 1 and counts.loc["kto", "gcs-box"] == 0
+    a = audit(df)
+    assert a["link0"].empty and "Clarabel" in a["caveats"]
+
+
+def test_failure_buckets():
+    from hitw.analysis import failure_buckets
+    rows = [
+        (_rec("kto", 0), "success"),
+        (_rec("kto", 1, "infeasible", failure_label="reported_feasible_but_collides", collision_phase="transit"),
+         "collides_transit"),
+        (_rec("kto", 2, "infeasible", failure_label="reported_feasible_but_collides", collision_phase="window"),
+         "collides_window"),
+        (_rec("kto", 3, "infeasible", failure_label="collision_free_but_misses_window"), "misses_window"),
+        (_rec("iris-gcs", 4, "infeasible", failure_label="infeasible_reported",
+              planner_extras={"solution_result": "iris_seed_failed"}), "iris_seed_or_endpoint_failed"),
+        (_rec("iris-gcs", 5, "infeasible", failure_label="infeasible_reported",
+              planner_extras={"solution_result": "endpoint_not_in_region"}), "iris_seed_or_endpoint_failed"),
+        (_rec("kto", 6, "infeasible", failure_label="infeasible_reported"), "infeasible_local_min"),
+        (_rec("kto", 7, "iteration_limit", failure_label="timeout"), "iteration_limit"),
+        (_rec("kto", 8, "timeout", failure_label="timeout"), "timeout"),
+        (_rec("iris-gcs", 9, "timeout", failure_label="timeout", planner_extras={"solution_result": "budget_expired"}),
+         "timeout"),
+        # an old record without collision_phase: placed by t_min against its windows
+        (_rec("kto", 10, "infeasible", failure_label="reported_feasible_but_collides", t_min=3.0, delta=[0.2]),
+         "collides_window"),
+        (_rec("kto", 11, "infeasible", failure_label="reported_feasible_but_collides", t_min=1.0, delta=[0.2]),
+         "collides_transit"),
+    ]
+    df = _frame([r for r, _ in rows])
+    assert list(failure_buckets(df)) == [b for _, b in rows]
+
+
+def test_certified_infeasible_is_not_counted_and_solvability_is_known():
+    df = _frame([_rec("kto", 0), _rec("rrt-connect", 0, "infeasible", failure_label="infeasible_reported"),
+                 _rec("kto", 1, "infeasible", failure_label="infeasible_reported"),
+                 _rec("rrt-connect", 1, "infeasible", failure_label="infeasible_reported"),
+                 _rec("kto", 2, "infeasible", failure_label="infeasible_reported", certified_infeasible=True)])
+    assert list(df.sort_values(["seed", "config_label"])["known_solvable"]) == [True, True, False, False, False]
+    row = summarize(df).set_index("config_label").loc["kto"]
+    assert (row["n"], row["k"], row["n_certified_infeasible"], row["n_solvable"]) == (2, 1, 1, 1)
+    assert row["p_solvable"] == 1.0
+
+
+def test_difficulty_is_shared_across_a_problem():
+    killed = _rec("kto", 0, "timeout", failure_label="timeout")
+    df = _frame([killed, _rec("linear", 0, linear_feasible=False, velocity_utilization=0.8, opening_area=[0.2])])
+    row = df.set_index("config_label").loc["kto"]
+    assert row["linear_feasible"] == False and row["velocity_utilization"] == 0.8
+
+
+def test_nontrivial_fraction_and_complementarity():
+    from hitw.analysis import complementarity, nontrivial_fraction
+    recs = []
+    for s in range(4):
+        recs += [_rec("linear", s, "success" if s == 0 else "infeasible", linear_feasible=s == 0,
+                      failure_label=None if s == 0 else "reported_feasible_but_collides"),
+                 _rec("kto", s, "success" if s < 3 else "infeasible", linear_feasible=s == 0),
+                 _rec("rrt-connect", s, "success" if s in (0, 3) else "infeasible", linear_feasible=s == 0)]
+    df = _frame(recs)
+    nf = nontrivial_fraction(df).iloc[0]
+    assert (nf["problems"], nf["nontrivial"], nf["unknown"]) == (4, 3, 0) and nf["fraction"] == 0.75
+    counts, pct = complementarity(df)
+    assert counts.loc["kto", "rrt-connect"] == 2 and counts.loc["rrt-connect", "kto"] == 1
+    assert abs(pct.loc["kto", "rrt-connect"] - 50.0) < 1e-9
+
+
+def test_audit_counts_link0_pairs_and_overruns():
+    from hitw.analysis import audit
+    df = _frame([_rec("kto", 0, min_distance_pair=["iiwa_link_0", "wall0_box3"], budget_overrun=True),
+                 _rec("kto", 1, min_distance_pair=["iiwa_link_4", "wall0_box1"], budget_overrun=False),
+                 _rec("gcs-box", 0, min_distance_pair=["iiwa_link_0", "wall0_box2"])])
+    a = audit(df)
+    assert dict(zip(a["link0"]["config_label"], a["link0"]["n_link0"])) == {"gcs-box": 1, "kto": 1}
+    assert dict(zip(a["overruns"]["config_label"], a["overruns"]["budget_overrun"])) == {"gcs-box": 0, "kto": 1}
+
+
+def test_kaplan_meier_ecdf():
+    from hitw.analysis import km_ecdf
+    t, f = km_ecdf(np.array([1.0, 2.0, 3.0, 4.0]), np.array([True, False, True, False]))
+    assert list(t) == [1.0, 3.0]
+    assert abs(f[0] - 0.25) < 1e-12 and abs(f[1] - (1 - 0.75 * 0.5)) < 1e-12
+
+
+def test_figures_survive_a_tiny_file():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("figures", Path(__file__).resolve().parents[1] / "scripts/figures.py")
+    figures = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(figures)
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "r.jsonl"
+        for r in (_rec("kto", 0, linear_feasible=False), _rec("linear", 0, "infeasible", linear_feasible=False,
+                                                              failure_label="reported_feasible_but_collides"),
+                  _fake_find("uniform-sampling", 0, 0.01, 100, 0)):
+            append_result(p, r)
+        assert figures.main([str(p), "--out", str(Path(d) / "figs")]) == 0
+        assert any((Path(d) / "figs").glob("*.png"))
