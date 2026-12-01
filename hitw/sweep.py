@@ -13,9 +13,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
-
-from .harness import (append_result, done_keys, find_trial, load_results, planner_ref, resolve, run_trial,
+from .harness import (append_result, done_keys, find_crash_record, find_trial, planner_ref, resolve, run_trial,
                       timeout_record)
 from .sequences import POSE_MODES
 
@@ -41,12 +39,12 @@ class Trial:
         The resolved config, field by field.
     task : str
         "connect" or "find".
-    budget_from : str or None
-        Config label of a reference run whose median search time on the same
-        (seed, beta, eps) is this trial's budget (equal compute); None means
-        the sweep's cap.
     pose_mode : {"letter", "random"}
         How the problem's crossing poses are drawn.
+    eps_group : tuple of float
+        Nested trial of a wall_blind finder: the eps values one run is
+        graded against (one record each); `eps` is the largest.  Empty for
+        an ordinary trial.
     """
 
     method: str
@@ -58,16 +56,17 @@ class Trial:
     planner: str
     config: tuple
     task: str
-    budget_from: str | None = None
     pose_mode: str = "letter"
+    eps_group: tuple = ()
 
     @property
-    def key(self) -> tuple:
-        return (self.method, self.config_label, self.seed, self.beta, self.eps, self.n_walls, self.pose_mode)
+    def keys(self) -> list[tuple]:
+        """The results-file keys (`harness.trial_key`) of the record(s) this trial writes."""
+        return [(self.method, self.config_label, self.seed, self.beta, e, self.n_walls, self.pose_mode)
+                for e in (self.eps_group or (self.eps,))]
 
 
-def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict | None = None,
-         pose_mode: str = "letter") -> list[Trial]:
+def grid(entries, seeds, betas, eps_values, n_walls_values, *, pose_mode: str = "letter") -> list[Trial]:
     """Return the trials of a full grid.
 
     Parameters
@@ -84,62 +83,62 @@ def grid(entries, seeds, betas, eps_values, n_walls_values, *, budget_from: dict
         Clearances in meters.
     n_walls_values : list of int
         Wall counts for connect planners; find planners always use 1 wall.
-    budget_from : dict, optional
-        {config label or method id: reference config label}: give those
-        find runs the reference run's median search time on the same
-        (seed, beta, eps) as their budget, e.g.
-        ``{"uniform-sampling": "ik-restarts"}``.  The reference must be a
-        find run of the grid.
     pose_mode : {"letter", "random"}
         How every trial's crossing poses are drawn.
 
     Returns
     -------
     list of Trial
+        A wall_blind find planner gets one nested trial per (seed, beta),
+        graded against every eps (`harness.find_trial`); every other run
+        one trial per grid point.
 
     Raises
     ------
     KeyError, ValueError
         If a reference or an option is invalid, two entries resolve to the
-        same config label, a `budget_from` entry does not name two
-        different find runs of the grid, or `pose_mode` is unknown.
+        same config label, or `pose_mode` is unknown.
     """
     if pose_mode not in POSE_MODES:
         raise ValueError(f"pose_mode must be one of {POSE_MODES}, got {pose_mode!r}")
-    resolved, labels = [], {}
+    resolved, labels = [], set()
     for entry in entries:
         ref, options = (entry, None) if isinstance(entry, str) else entry
         spec, cfg = resolve(ref, options)
         label = spec.config_label(cfg)
         if label in labels:
             raise ValueError(f"two grid entries resolve to {label!r}")
-        labels[label] = spec
+        labels.add(label)
         resolved.append((spec, label, planner_ref(ref), tuple(spec.config_dict(cfg).items())))
-    budget_from = dict(budget_from or {})
-    finds = {lab for lab, spec in labels.items() if spec.task == "find"}
-    for who, ref in budget_from.items():
-        targets = [lab for lab in finds if lab == who or labels[lab].id == who]
-        if not targets or ref not in finds or ref in targets:
-            raise ValueError(f"budget_from {who!r} -> {ref!r}: both must be different find runs of the grid "
-                             f"(find runs: {sorted(finds)})")
+    eps_values = [float(e) for e in eps_values]
+    group = tuple(sorted(set(eps_values), reverse=True))
     trials = []
-    for (spec, label, ref, cfg), b, n, e, s in itertools.product(resolved, betas, n_walls_values, eps_values, seeds):
-        if spec.task == "find" and n != n_walls_values[0]:
-            continue
-        trials.append(Trial(spec.id, label, int(s), float(b), float(e), 1 if spec.task == "find" else int(n),
-                            ref, cfg, spec.task, budget_from.get(label, budget_from.get(spec.id)), pose_mode))
+    for spec, label, ref, cfg in resolved:
+        nested = spec.task == "find" and spec.wall_blind and len(group) > 1
+        for b, n, e, s in itertools.product(betas, n_walls_values, group[:1] if nested else eps_values, seeds):
+            if spec.task == "find" and n != n_walls_values[0]:
+                continue
+            trials.append(Trial(spec.id, label, int(s), float(b), float(e), 1 if spec.task == "find" else int(n),
+                                ref, cfg, spec.task, pose_mode, group if nested else ()))
     return trials
 
 
-def _crash_record(t: Trial, cap: float | None, elapsed: float, e: Exception) -> dict:
-    r = timeout_record(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap, dict(t.config), pose_mode=t.pose_mode)
-    r.update({"status": "infeasible", "failure_label": "infeasible_reported", "killed": False,
-              "solve_time": elapsed, "total_time": elapsed, "error": f"{type(e).__name__}: {e}"})
-    return r
+def _crash_records(t: Trial, cap: float | None, elapsed: float | None, *, error: str | None = None,
+                   kill_timer: float | None = None, startup: float | None = None) -> list[dict]:
+    """The record(s) of a trial whose process raised (`error`) or was killed."""
+    if t.task == "find":
+        return [find_crash_record(t.planner, t.seed, t.beta, e, cap, dict(t.config), pose_mode=t.pose_mode,
+                                  killed=kill_timer is not None, error=error)
+                for e in (t.eps_group or (t.eps,))]
+    r = timeout_record(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap, dict(t.config), planner_time=elapsed,
+                       startup_time=startup, kill_timer=kill_timer, pose_mode=t.pose_mode)
+    if kill_timer is None:
+        r.update({"status": "infeasible", "failure_label": "infeasible_reported", "killed": False,
+                  "solve_time": elapsed, "total_time": elapsed, "error": error})
+    return [r]
 
 
-def _worker(t: Trial, out_path: str, cap: float | None, budget: float | None, budget_source: str | None,
-            t_spawn: float, started) -> None:
+def _worker(t: Trial, out_path: str, cap: float | None, t_spawn: float, started) -> None:
     t0 = time.perf_counter()
     resolve(t.planner, dict(t.config))            # a bad option is an error, never a trial outcome
 
@@ -148,16 +147,18 @@ def _worker(t: Trial, out_path: str, cap: float | None, budget: float | None, bu
 
     try:
         if t.task == "find":
-            r = find_trial(t.planner, t.seed, t.beta, t.eps, config=dict(t.config), cap=cap, budget=budget,
-                           budget_source=budget_source, t_process_start=t_spawn, on_planner_start=mark,
+            r = find_trial(t.planner, t.seed, t.beta, list(t.eps_group) if t.eps_group else t.eps,
+                           config=dict(t.config), cap=cap, t_process_start=t_spawn, on_planner_start=mark,
                            pose_mode=t.pose_mode)
         else:
             r = run_trial(t.planner, t.seed, t.beta, t.eps, t.n_walls, cap=cap, config=dict(t.config),
                           t_process_start=t_spawn, on_planner_start=mark, pose_mode=t.pose_mode,
                           difficulty_cache=difficulty_cache(out_path))
+        records = r if isinstance(r, list) else [r]
     except Exception as e:  # a crash is recorded, not lost; its timing is the real elapsed time
-        r = _crash_record(t, cap, time.perf_counter() - t0, e)
-    append_result(out_path, r)
+        records = _crash_records(t, cap, time.perf_counter() - t0, error=f"{type(e).__name__}: {e}")
+    for rec in records:
+        append_result(out_path, rec)
 
 
 def difficulty_cache(out_path: str | Path) -> Path:
@@ -166,22 +167,11 @@ def difficulty_cache(out_path: str | Path) -> Path:
     return out_path.with_name(out_path.stem + "_difficulty")
 
 
-def reference_budget(records: list[dict], t: Trial) -> float | None:
-    """Return the median search time of run `t.budget_from` on t's (seed, beta, eps, pose_mode), or None if there is none."""
-    times = [r.get("search_time", r.get("planner_wall_clock")) for r in records
-             if r["config_label"] == t.budget_from and int(r["seed"]) == t.seed
-             and float(r["beta"]) == t.beta and float(r["eps"]) == t.eps
-             and r.get("pose_mode", "letter") == t.pose_mode]
-    times = [x for x in times if x is not None]
-    return float(np.median(times)) if times else None
-
-
 @dataclass
 class SweepStats:
     run: int = 0
     skipped: int = 0
     killed: int = 0
-    no_reference: int = 0
     statuses: dict = field(default_factory=dict)
 
 
@@ -200,7 +190,6 @@ def run_sweep(trials: list[Trial], out_path: str | Path, *, cap: float | dict | 
         The planner's wall-clock budget in seconds, handed to it as its
         `Budget`; a dict maps a config label or, failing that, a method id
         to its budget (missing entries run unlimited); None for unlimited.
-        A trial with ``budget_from`` uses its reference's time instead.
     startup_grace : float
         Seconds added to the budget for everything else in the process
         (spawn, imports, problem and scene build, the dense re-check); the
@@ -215,19 +204,13 @@ def run_sweep(trials: list[Trial], out_path: str | Path, *, cap: float | dict | 
     Returns
     -------
     SweepStats
-        Trials run, skipped, killed, and left for want of a reference time
-        (``no_reference``; rerun the sweep once those references exist).
+        Trials run, skipped (already in the file) and killed.
 
     Raises
     ------
     ValueError
         Before anything runs, if `cap` names a label or method not in
         `trials`.
-
-    Notes
-    -----
-    Trials with ``budget_from`` run after all the others, reading their
-    reference's records from `out_path`.
     """
     out_path = str(out_path)
     caps = cap if isinstance(cap, dict) else {}
@@ -241,49 +224,33 @@ def run_sweep(trials: list[Trial], out_path: str | Path, *, cap: float | dict | 
 
     ctx = mp.get_context("spawn")
     done = done_keys(out_path)
-    todo = [t for t in trials if t.key not in done]
+    todo = [t for t in trials if not all(k in done for k in t.keys)]
     stats = SweepStats(skipped=len(trials) - len(todo))
     if verbose:
         print(f"sweep: {len(todo)} trials to run, {stats.skipped} already done, {workers} workers, cap {cap}")
     t_sweep = time.perf_counter()
-    for dependent in (False, True):
-        queue = [(t, None) for t in todo if (t.budget_from is not None) == dependent]
-        if dependent and queue:
-            records = load_results(out_path)
-            ready = []
-            for t, _ in queue:
-                b = reference_budget(records, t)
-                if b is None:
-                    stats.no_reference += 1
-                    if verbose:
-                        print(f"  WAIT {t.config_label} seed={t.seed} beta={t.beta} eps={1e3*t.eps:.1f}mm: "
-                              f"no {t.budget_from} record to take its budget from", flush=True)
-                else:
-                    ready.append((t, b))
-            queue = ready
-        _run_queue(queue, out_path, cap_of, startup_grace, workers, verbose, poll, ctx, stats, len(todo))
+    _run_queue(todo, out_path, cap_of, startup_grace, workers, verbose, poll, ctx, stats, len(todo))
     if verbose:
-        print(f"sweep finished in {time.perf_counter() - t_sweep:.0f}s: {stats.run} run, {stats.killed} killed"
-              + (f", {stats.no_reference} waiting for a reference" if stats.no_reference else ""))
+        print(f"sweep finished in {time.perf_counter() - t_sweep:.0f}s: {stats.run} run, {stats.killed} killed")
     return stats
 
 
 def _run_queue(queue, out_path, cap_of, startup_grace, workers, verbose, poll, ctx, stats, n_todo):
-    """Run (trial, budget or None) pairs in subprocesses under their kill timers."""
+    """Run trials in subprocesses under their kill timers."""
     active = []
 
     def name(t):
-        return f"{t.config_label} seed={t.seed} beta={t.beta} eps={1e3*t.eps:.1f}mm walls={t.n_walls}"
+        eps = "/".join(f"{1e3 * e:.1f}" for e in (t.eps_group or (t.eps,)))
+        return f"{t.config_label} seed={t.seed} beta={t.beta} eps={eps}mm walls={t.n_walls}"
 
     while queue or active:
         while queue and len(active) < workers:
-            t, budget = queue.pop(0)
-            source = f"equal:{t.budget_from}" if budget is not None else None
-            wall_clock = budget if budget is not None else cap_of(t)
+            t = queue.pop(0)
+            wall_clock = cap_of(t)
             kill = None if wall_clock is None else wall_clock + startup_grace
             started = ctx.Value("d", 0.0)
             t_spawn = time.time()
-            p = ctx.Process(target=_worker, args=(t, out_path, cap_of(t), budget, source, t_spawn, started),
+            p = ctx.Process(target=_worker, args=(t, out_path, wall_clock, t_spawn, started),
                             daemon=True)
             p.start()
             active.append((t, p, time.perf_counter(), t_spawn, started, wall_clock, kill))
@@ -302,11 +269,9 @@ def _run_queue(queue, out_path, cap_of, startup_grace, workers, verbose, poll, c
                     p.kill()
                     p.join()
                 now, t_planner = time.time(), started.value or None
-                append_result(out_path, timeout_record(
-                    t.planner, t.seed, t.beta, t.eps, t.n_walls, wall_clock, dict(t.config),
-                    planner_time=(now - t_planner) if t_planner else None,
-                    startup_time=(t_planner - t_spawn) if t_planner else None, kill_timer=kill,
-                    pose_mode=t.pose_mode))
+                for rec in _crash_records(t, wall_clock, (now - t_planner) if t_planner else None, kill_timer=kill,
+                                          startup=(t_planner - t_spawn) if t_planner else None):
+                    append_result(out_path, rec)
                 stats.run += 1
                 stats.killed += 1
                 if verbose:

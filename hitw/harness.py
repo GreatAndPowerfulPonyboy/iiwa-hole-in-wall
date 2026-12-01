@@ -502,60 +502,35 @@ def run_trial(method: str, seed: int, beta: float, eps: float, n_walls: int, *,
     return _jsonable(r)
 
 
-def find_trial(method: str, seed: int, beta: float, eps: float, *, config=None, cap: float | None = None,
-               budget: float | None = None, budget_source: str | None = None,
-               t_process_start: float | None = None, on_planner_start=None, pose_mode: str = "letter") -> dict:
-    """Run one find trial and return its JSON-ready record.
+FIND_STATUSES = ("found", "budget_exhausted", "sample_cap", "crashed")
 
-    The finder sees the wall of the 1-wall problem of (seed, beta) at eps
-    through a `WallView` and the wall's services, draws from the planner
-    stream, and only proposes candidates.  The harness validates each one
-    (`find.validate`, the find task's success standard), counts attempts,
-    timestamps the first valid one on the budget clock, and stops asking for
-    candidates once the budget expires or the finder is exhausted.
 
-    Parameters
-    ----------
-    method : str
-        Find planner reference: a registered id or ``"path/to/file.py:function"``,
-        optionally with ``[key=value,...]``.
-    seed : int
-        Trial seed.
-    beta : float
-        Roll band in radians.
-    eps : float
-        Clearance in meters.
-    config : dict or config instance, optional
-        The finder's options; None means its defaults.
-    cap : float or None
-        Wall-clock budget in seconds; None means unlimited.
-    budget : float, optional
-        A budget that replaces `cap` (equal compute with a reference finder).
-    budget_source : str, optional
-        Where `budget` came from, recorded as is; defaults to "cap" or
-        "unlimited".
-    t_process_start : float, optional
-        ``time.time()`` when the trial's process started.
-    on_planner_start : callable, optional
-        Called with ``time.time()`` immediately before the finder.
-    pose_mode : {"letter", "random"}
-        How the hidden pose is drawn (see `trial_sequence`).
+def find_crash_record(method: str, seed: int, beta: float, eps: float, cap: float | None, config=None, *,
+                      pose_mode: str = "letter", killed: bool = False, error: str | None = None) -> dict:
+    """Record of a find trial whose process raised or was killed: unsolved, counts unknown."""
+    r = base_record(method, seed, beta, eps, 1, config, pose_mode)
+    r.update({"status": "crashed", "solved": False, "time": cap, "budget": cap, "killed": killed,
+              "candidates": None, "collision_checks": None, "distance_evals": None, "n_valid": None,
+              "progress": [], "error": error})
+    return r
 
-    Returns
-    -------
-    dict
-        The trial record: attempts, valid attempts, search time, time and
-        attempt of the first valid candidate, up to five valid candidates
-        and their distance to the hidden configuration, why the search
-        stopped ("budget" or "exhausted"), and per attempt the finder's info
-        when it yields any.
 
-    Raises
-    ------
-    ValueError
-        If the planner is not a find planner or an option is invalid.
-    TypeError
-        If a candidate is not a 7-vector.
+def find_trial(method: str, seed: int, beta: float, eps, *, config=None, cap: float | None = None,
+               t_process_start: float | None = None, on_planner_start=None, pose_mode: str = "letter"):
+    """Run one find trial; return its record, or a list of records when `eps` is a list.
+
+    The harness validates every candidate the finder yields and logs each
+    valid hit in ``progress`` as [time, candidate, collision_checks,
+    distance_evals, min_distance] (cumulative counts of the harness's own
+    validation queries).  ``time`` is the first hit, or the cap when there
+    is none within it.
+
+    With a list of eps (wall_blind finders only) one run is graded against
+    the wall of each eps.  The walls are nested (same q*, opening = U
+    buffered by eps), so a candidate that collides at a larger eps collides
+    at every smaller one; it is checked largest eps first and counted as
+    one boolean check at the smaller eps without running it, which gives
+    every eps the counts of a standalone run.
     """
     from .api import WallView
     from .find import validate
@@ -564,82 +539,91 @@ def find_trial(method: str, seed: int, beta: float, eps: float, *, config=None, 
     spec, cfg = resolve(method, config)
     if spec.task != "find":
         raise ValueError(f"{spec.id} is a {spec.task} planner; find_trial runs find planners")
-    wall_clock = budget if budget is not None else cap
-    r = base_record(method, seed, beta, eps, 1, cfg, pose_mode)
-    r.update({"wall_clock_cap": cap, "budget": wall_clock,
-              "budget_source": budget_source or ("cap" if cap is not None else "unlimited")})
+    single = np.isscalar(eps)
+    eps_list = [float(eps)] if single else sorted({float(e) for e in eps}, reverse=True)
+    if len(eps_list) > 1 and not spec.wall_blind:
+        raise ValueError(f"{spec.id} looks at the wall, so it must run once per eps")
+    recs = [base_record(method, seed, beta, e, 1, cfg, pose_mode) for e in eps_list]
+    for r in recs:
+        r["budget"] = cap
+
+    def done(status, **fields):
+        for r in recs:
+            r.update(status=status, **fields)
+        return _jsonable(recs[0] if single else recs)
+
     if beta > 0 and not spec.supports_beta_positive:
-        r.update({"status": "unsupported", "killed": False, "note": f"{spec.id} is registered for beta = 0 only"})
-        return _jsonable(r)
-    t_start = time.perf_counter()
-    seq = trial_sequence(seed, beta, eps, 1, pose_mode)
-    if seq is None:
-        r.update({"status": "infeasible", "killed": False, "note": "no sequence"})
-        return _jsonable(r)
-    c, wall = seq.crossings[0], seq.walls[0]
-    check_scene = make_scene([wall], beta=beta)
-    valid_star, d_star = validate(check_scene, c.q_star, beta)
-    r.update({"sequence": [c.name], "roll_draw": [c.roll_draw], "q_star": c.q_star,
-              "q_star_valid": valid_star, "q_star_min_distance": d_star})
-    r.update({k: v[0] if isinstance(v, list) else v for k, v in wall_difficulty(seq).items()})
-    view = WallView.of(wall, beta, eps, seq.speed)
+        return done("unsupported")
+    seqs = [trial_sequence(seed, beta, e, 1, pose_mode) for e in eps_list]
+    if any(s is None for s in seqs):
+        return done("no_problem")
+    q_star = seqs[0].crossings[0].q_star
+    assert all(np.array_equal(s.crossings[0].q_star, q_star) for s in seqs), "walls of one seed must share q*"
+
+    cells = []
+    for r, seq in zip(recs, seqs):
+        scene = make_scene(seq.walls, beta=beta)
+        r.update({"q_star": q_star, "q_star_valid": validate(scene, q_star, beta)[0],
+                  "sequence": [seq.crossings[0].name]})
+        r.update({k: v[0] if isinstance(v, list) else v for k, v in wall_difficulty(seq).items()})
+        cells.append({"scene": scene, "counts": {"collision_checks": 0, "distance_evals": 0}, "progress": [],
+                      "attempts": []})
+
+    seq = seqs[0]
+    view = WallView.of(seq.walls[0], beta, eps_list[0], seq.speed)
     svc = Services.for_wall(view, drake_seed=seed)
-    rng = planner_rng(seed)
-    q_star_free = check_scene.q_free(c.q_star)
-    n = n_valid = n_reported = n_false = 0
-    first, valid_qs, dists, attempts = None, [], [], []
-    stopped = "exhausted"
+    in_band = lambda q: all(abs(q[j]) <= beta + 1e-6 for j in params.ROLL_JOINTS)  # noqa: E731
     t_planner = time.time()
-    r["startup_time"] = t_planner - (t_process_start if t_process_start is not None else t_entry)
+    startup = t_planner - (t_process_start if t_process_start is not None else t_entry)
     if on_planner_start is not None:
         on_planner_start(t_planner)
-    clock = Budget(wall_clock)
-    candidates = spec.func(view, svc, clock, rng, cfg)
+    clock = Budget(cap)
+    candidates = spec.func(view, svc, clock, planner_rng(seed), cfg)
+    n, stopped = 0, "sample_cap"
     try:
         while True:
             if clock.expired():
-                stopped = "budget"
+                stopped = "budget_exhausted"
                 break
-            try:
-                item = next(candidates)
-            except StopIteration:
+            item = next(candidates, None)
+            if item is None:
                 break
             q, info = item if isinstance(item, tuple) else (item, None)
             q = np.asarray(q, dtype=float).ravel()
             if q.shape != (7,):
                 raise TypeError(f"{spec.id} proposed a candidate of shape {q.shape}, not (7,)")
             n += 1
-            valid, d = validate(check_scene, q, beta)
-            if valid:
-                n_valid += 1
-                if first is None:
-                    first = {"attempt": n, "time": clock.elapsed(), "min_distance": d}
-                if len(valid_qs) < 5:
-                    valid_qs.append(q.tolist())
-                dists.append(float(np.linalg.norm(check_scene.q_free(q) - q_star_free)))
-            if info is not None:
-                attempts.append({**info, "valid": valid, "min_distance": d, "q": q.tolist()})
-                if info.get("reported_success"):
-                    n_reported += 1
-                    n_false += not valid
+            collided = False
+            for cell in cells:                     # largest eps first
+                c = cell["counts"]
+                if collided:
+                    c["collision_checks"] += 1
+                    valid, d = False, None
+                else:
+                    valid, d = validate(cell["scene"], q, beta, c)
+                    collided = d is None and in_band(q)
+                if valid:
+                    cell["progress"].append([clock.elapsed(), n, c["collision_checks"], c["distance_evals"], d])
+                if info is not None:
+                    cell["attempts"].append({**info, "valid": valid, "min_distance": d, "q": q.tolist()})
     finally:
         candidates.close()
     search = clock.elapsed()
-    r.update({"status": "success" if n_valid else "infeasible", "killed": False,
-              "n_attempts": n, "n_valid": n_valid, "search_time": search, "planner_wall_clock": search,
-              **_budget_fields(wall_clock, search),
-              "time_to_first_valid": first["time"] if first else None,
-              "first_valid_attempt": first["attempt"] if first else None,
-              "first_valid_min_distance": first["min_distance"] if first else None,
-              "attempts_per_s": n / search if search > 0 else None, "stopped": stopped,
-              "valid_qs": valid_qs, "valid_dist_to_q_star": dists,
-              "n_collision_checks": svc.n_collision_checks, "n_distance_evals": svc.n_distance_evals,
-              "total_time": time.perf_counter() - t_start})
-    if attempts:
-        r["attempts"] = attempts
-        if any("reported_success" in a for a in attempts):
-            r.update({"n_reported_success": n_reported, "n_false_positive": n_false})
-    return _jsonable(r)
+
+    for r, cell in zip(recs, cells):
+        prog = cell["progress"]
+        solved = bool(prog) and (cap is None or prog[0][0] <= cap)
+        r.update({"status": "found" if solved else stopped, "solved": solved,
+                  "time": prog[0][0] if solved else (cap if cap is not None else search),
+                  "candidates": n, "n_valid": len(prog), **cell["counts"], "progress": prog,
+                  "search_time": search, "startup_time": startup, **_budget_fields(cap, search)})
+        if cell["attempts"]:
+            r["attempts"] = cell["attempts"]
+            reported = [a for a in cell["attempts"] if a.get("reported_success")]
+            if any("reported_success" in a for a in cell["attempts"]):
+                r["n_reported_success"] = len(reported)
+                r["n_false_positive"] = sum(not a["valid"] for a in reported)
+    return _jsonable(recs[0] if single else recs)
 
 
 def append_result(path: str | Path, record: dict) -> None:

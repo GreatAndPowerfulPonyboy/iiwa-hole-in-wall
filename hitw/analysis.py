@@ -13,11 +13,12 @@ speed limits and is left out of success rates, and a problem some run
 solved is known_solvable.  Success is reported over all counted problems
 and over the known-solvable ones; the rest are of unknown solvability.
 Fields added to the records over time are read with defaults, so older
-results files load.
+results files load.  The find task's tables are at the end (`find_runs`).
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Mapping
 
@@ -52,7 +53,7 @@ def wilson(k: int, n: int, z: float = 1.959964) -> tuple[float, float, float]:
     denom = 1 + z * z / n
     centre = (p + z * z / (2 * n)) / denom
     half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
-    return (p, centre - half, centre + half)
+    return (p, min(p, max(0.0, centre - half)), max(p, min(1.0, centre + half)))
 
 
 def display_label(method: str, config_label: str) -> str:
@@ -339,83 +340,6 @@ def paired_table(df: pd.DataFrame, labels: list[str] | None = None) -> pd.DataFr
     return pd.DataFrame(rows)
 
 
-def find_frame(path: str | Path) -> pd.DataFrame:
-    """Load the find-task records of a results file, one row per (finder run, wall).
-
-    Parameters
-    ----------
-    path : str or Path
-        Results file.
-
-    Returns
-    -------
-    pandas.DataFrame
-        method, config_label, seed, beta, eps, the hidden pose's name and
-        validity, attempts, valid attempts, search time, budget, and for
-        IK restarts the reported successes and false positives.
-
-    Raises
-    ------
-    ValueError
-        If a (method, config_label) mixes rng schemes.
-    """
-    rows = []
-    for r in load_results(path):
-        if r["task"] != "find" or "n_attempts" not in r:          # unsupported, or no problem for the seed
-            continue
-        d = r.get("detail", {})          # converted records keep the finder's own summary here
-        rows.append({"method": r["method"], "config_label": r["config_label"], "rng_scheme": r["rng_scheme"],
-                     "seed": r["seed"], "beta": r["beta"], "eps": r["eps"], "pose_mode": r.get("pose_mode", "letter"),
-                     "sequence": r["sequence"][0], "opening_area": r.get("opening_area"),
-                     "eps_over_rho": r.get("eps_over_rho"),
-                     "q_star_valid": r["q_star_valid"], "K": r["planner_config"].get("K"),
-                     "n_attempts": r["n_attempts"], "n_valid": r["n_valid"], "search_time": r["search_time"],
-                     "time_to_first_valid": r["time_to_first_valid"], "budget": r["budget"],
-                     "budget_source": r.get("budget_source"),
-                     "reported": r.get("n_reported_success", d.get("n_reported_success")),
-                     "false_pos": r.get("n_false_positive", d.get("n_false_positive")),
-                     "attempts_per_s": r.get("attempts_per_s", d.get("samples_per_s"))})
-    df = pd.DataFrame(rows)
-    check_rng_schemes(df)
-    return df
-
-
-def summarize_find(df: pd.DataFrame) -> pd.DataFrame:
-    """Summarize find trials per (method, config_label, beta, eps).
-
-    Parameters
-    ----------
-    df : pandas.DataFrame
-        From `find_frame`.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Pooled per-attempt probability p_hat = valid / attempts with its
-        Wilson interval (p, lo, hi); its 95% upper bound 3 / attempts after
-        zero hits (upper95); P(success within K) = 1 - (1 - p_hat)^K for
-        finders with a K option; trials with at least one valid attempt;
-        false positives (IK); median search time and budget; median attempts
-        per second.
-    """
-    out = []
-    for (m, c, b, e), g in df.groupby(["method", "config_label", "beta", "eps"]):
-        k, n = int(g["n_valid"].sum()), int(g["n_attempts"].sum())
-        p, lo, hi = wilson(k, n)
-        K = g["K"].dropna()
-        K = int(K.iloc[0]) if len(K) else None
-        out.append({"method": m, "config_label": c, "display": display_label(m, c), "beta": b, "eps": e,
-                    "trials": len(g), "K": K, "valid": k, "attempts": n, "p": p, "lo": lo, "hi": hi,
-                    "upper95": (3.0 / n) if (n and k == 0) else np.nan,
-                    "p_within_K": (1 - (1 - p) ** K) if K else np.nan,
-                    "trials_solved": int((g["n_valid"] > 0).sum()),
-                    "false_pos": int(g["false_pos"].sum()) if g["false_pos"].notna().any() else np.nan,
-                    "time_median": float(g["search_time"].median()),
-                    "budget_median": float(g["budget"].median()) if g["budget"].notna().any() else np.nan,
-                    "attempts_per_s": float(g["attempts_per_s"].median()) if g["attempts_per_s"].notna().any() else np.nan})
-    return pd.DataFrame(out).sort_values(["config_label", "beta", "eps"], ascending=[True, True, False])
-
-
 def nontrivial_fraction(df: pd.DataFrame) -> pd.DataFrame:
     """Count the problems the straight-line planner does not solve, per (pose_mode, beta, eps, n_walls).
 
@@ -539,33 +463,199 @@ def audit(df: pd.DataFrame) -> dict:
             "overruns": overruns, "caveats": CAVEATS}
 
 
-def km_ecdf(times: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Kaplan-Meier estimate of the fraction solved by each time, with right-censoring.
+# --- find task ----------------------------------------------------------------
 
-    Parameters
-    ----------
-    times : ndarray
-        Time of the first success, or of the end of the search for a trial
-        that found none.
-    observed : ndarray of bool
-        True where the trial succeeded at `times`, False where it was cut
-        off there.
+FIND_CELL = ["method", "config_label", "beta", "eps"]
 
-    Returns
-    -------
-    t : ndarray
-        The distinct success times, increasing.
-    solved : ndarray
-        Estimated fraction solved by each of them.
+
+def _find_row(r: dict) -> dict | None:
+    """One tidy row per find record; older records (before progress logging) are mapped onto the same fields."""
+    if r["task"] != "find" or r.get("status") in ("unsupported", "no_problem"):
+        return None
+    if "progress" in r:
+        prog = r["progress"]
+        first = prog[0] if r["solved"] else None
+        row = {"status": r["status"], "solved": r["solved"], "time": r["time"],
+               "candidates": r["candidates"], "collision_checks": r["collision_checks"],
+               "distance_evals": r["distance_evals"], "n_valid": r["n_valid"],
+               "first_checks": first[2] if first else np.nan,
+               "first_min_distance": first[4] if first else np.nan}
+    else:                                       # pre-progress format: first hit only, no harness counts
+        if "n_attempts" not in r:
+            return None
+        budget, t1 = r.get("budget"), r.get("time_to_first_valid")
+        solved = t1 is not None and (budget is None or t1 <= budget)
+        status = ("found" if solved else "crashed" if r.get("killed") or r.get("status") == "timeout"
+                  else "budget_exhausted" if r.get("stopped") == "budget" else "sample_cap")
+        row = {"status": status, "solved": solved, "time": t1 if solved else (budget or r["search_time"]),
+               "candidates": r["n_attempts"], "collision_checks": np.nan, "distance_evals": np.nan,
+               "n_valid": r["n_valid"], "first_checks": np.nan,
+               "first_min_distance": r.get("first_valid_min_distance") if solved else np.nan}
+    return {"method": r["method"], "config_label": r["config_label"],
+            "finder": display_label(r["method"], r["config_label"]), "rng_scheme": r["rng_scheme"],
+            "seed": int(r["seed"]), "beta": float(r["beta"]), "eps": float(r["eps"]),
+            "pose_mode": r.get("pose_mode", "letter"), "budget": r.get("budget"),
+            "search_time": r.get("search_time"), "opening_area": r.get("opening_area"),
+            "reported": r.get("n_reported_success"), "false_pos": r.get("n_false_positive"),
+            "planner_config": json.dumps(r["planner_config"], sort_keys=True), **row}
+
+
+def find_runs(source) -> pd.DataFrame:
+    """Tidy frame of find runs, one row per record, from a results path or a list of records."""
+    records = load_results(source) if isinstance(source, (str, Path)) else source
+    df = pd.DataFrame([row for row in map(_find_row, records) if row is not None])
+    check_rng_schemes(df)
+    if len(df):
+        mixed = df.groupby("config_label")["planner_config"].nunique()
+        if (mixed > 1).any():
+            raise ValueError(f"{list(mixed[mixed > 1].index)} label runs with different configs "
+                             "(e.g. an older default); analyse those files separately")
+    return df
+
+
+def success_table(df: pd.DataFrame, budget: float | None = None) -> pd.DataFrame:
+    """Success within `budget` seconds (default: each run's own budget) per cell, with Wilson 95% CI."""
+    rows = []
+    for key, g in df.groupby(FIND_CELL):
+        ok = g["solved"] if budget is None else g["solved"] & (g["time"] <= budget)
+        p, lo, hi = wilson(int(ok.sum()), len(g))
+        rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "n": len(g),
+                     "k": int(ok.sum()), "success": p, "lo": lo, "hi": hi})
+    return pd.DataFrame(rows)
+
+
+def solved_by(values: np.ndarray, solved: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Empirical CDF of the first-hit cost, counting unsolved runs in n but never as solved.
+
+    With every run censored at the same cap this is the Kaplan-Meier estimate,
+    and below the cap it is the success rate within that budget.
     """
-    times, observed = np.asarray(times, dtype=float), np.asarray(observed, dtype=bool)
-    order = np.argsort(times, kind="stable")
-    times, observed = times[order], observed[order]
-    t_out, f_out, surv = [], [], 1.0
-    for t in np.unique(times[observed]):
-        at_risk = int((times >= t).sum())
-        events = int(((times == t) & observed).sum())
-        surv *= 1.0 - events / at_risk
-        t_out.append(float(t))
-        f_out.append(1.0 - surv)
-    return np.array(t_out), np.array(f_out)
+    x = np.sort(np.asarray(values, float)[np.asarray(solved, bool)])
+    return x, np.arange(1, len(x) + 1) / len(values)
+
+
+def cost_stats(df: pd.DataFrame) -> pd.DataFrame:
+    """Median and IQR of time and collision checks to the first valid hit, and its clearance, over solved runs."""
+    def q(s, f):
+        return float(s.quantile(f)) if s.notna().any() else np.nan
+
+    rows = []
+    for key, g in df.groupby(FIND_CELL):
+        s = g[g["solved"]]
+        rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "n": len(g), "n_solved": len(s),
+                     "time_median": q(s["time"], .5), "time_q1": q(s["time"], .25), "time_q3": q(s["time"], .75),
+                     "checks_median": q(s["first_checks"], .5), "checks_q1": q(s["first_checks"], .25),
+                     "checks_q3": q(s["first_checks"], .75),
+                     "clearance_median": q(s["first_min_distance"], .5)})
+    return pd.DataFrame(rows)
+
+
+def rate_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-candidate hit probability p (pooled over walls) and the expected time to a first hit.
+
+    p = valid / candidates with a Wilson 95% CI (after zero hits `hi` is the
+    bound).  expected_time = (search time per candidate) / p, undefined
+    without a hit; expected_time_lo = (search time per candidate) / hi is a
+    lower bound that always exists.
+    """
+    rows = []
+    for key, g in df.groupby(FIND_CELL):
+        k, n = int(g["n_valid"].sum()), int(g["candidates"].sum())
+        p, lo, hi = wilson(k, n)
+        per_cand = g["search_time"].sum() / n if n else np.nan
+        rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "walls": len(g), "valid": k,
+                     "candidates": n, "p": p, "lo": lo, "hi": hi, "s_per_candidate": per_cand,
+                     "expected_time": per_cand / p if k else np.nan, "expected_time_lo": per_cand / hi})
+    return pd.DataFrame(rows)
+
+
+def wall_difficulty_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Static difficulty: the spread over walls of each wall's own hit probability p_wall, per cell."""
+    rows = []
+    for key, g in df.groupby(FIND_CELL):
+        pw = g["n_valid"] / g["candidates"].where(g["candidates"] > 0)
+        rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "walls": len(g),
+                     "p_wall_median": float(pw.median()), "p_wall_q1": float(pw.quantile(.25)),
+                     "p_wall_q3": float(pw.quantile(.75)), "walls_no_hit": int((g["n_valid"] == 0).sum())})
+    return pd.DataFrame(rows)
+
+
+def false_positive_table(df: pd.DataFrame) -> pd.DataFrame:
+    """For finders that report their own success (IK): reported successes that fail validation, Wilson 95% CI."""
+    rows = []
+    for key, g in df[df["reported"].notna()].groupby(FIND_CELL):
+        k, n = int(g["false_pos"].sum()), int(g["reported"].sum())
+        p, lo, hi = wilson(k, n)
+        rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "reported": n,
+                     "false_pos": k, "fp_rate": p, "lo": lo, "hi": hi})
+    return pd.DataFrame(rows)
+
+
+def _slope(eps, valid, cands) -> float:
+    p = valid / cands
+    return float(np.polyfit(np.log(eps), np.log(p), 1)[0])
+
+
+def scaling_slopes(df: pd.DataFrame, n_boot: int = 2000, boot_seed: int = 0) -> pd.DataFrame:
+    """Slope of log p vs log eps per (finder, beta), with a 95% bootstrap CI that resamples walls.
+
+    Only eps with at least one hit enter the fit (``eps_used``); a bootstrap
+    resample in which one of those loses all its hits is dropped
+    (``boot_kept`` counts the rest).
+    """
+    rng = np.random.default_rng(boot_seed)
+    rows = []
+    for (m, c, b), g in df.groupby(["method", "config_label", "beta"]):
+        tab = g.pivot_table(index="seed", columns="eps", values=["n_valid", "candidates"], aggfunc="sum")
+        valid, cands = tab["n_valid"].fillna(0).to_numpy(), tab["candidates"].fillna(0).to_numpy()
+        eps = tab["n_valid"].columns.to_numpy(float)
+        use = valid.sum(0) > 0
+        row = {"method": m, "config_label": c, "beta": b, "finder": g["finder"].iloc[0],
+               "eps_used": int(use.sum()), "slope": np.nan, "lo": np.nan, "hi": np.nan, "boot_kept": 0}
+        if use.sum() >= 2:
+            row["slope"] = _slope(eps[use], valid.sum(0)[use], cands.sum(0)[use])
+            boots = []
+            for _ in range(n_boot):
+                i = rng.integers(0, len(valid), len(valid))
+                v, n = valid[i].sum(0)[use], cands[i].sum(0)[use]
+                if (v > 0).all():
+                    boots.append(_slope(eps[use], v, n))
+            if boots:
+                row.update(lo=float(np.percentile(boots, 2.5)), hi=float(np.percentile(boots, 97.5)),
+                           boot_kept=len(boots))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def holm(pvalues) -> np.ndarray:
+    """Holm-Bonferroni adjusted p-values."""
+    p = np.asarray(pvalues, float)
+    order = np.argsort(p)
+    adj = np.minimum(1.0, np.maximum.accumulate((len(p) - np.arange(len(p))) * p[order]))
+    out = np.empty_like(adj)
+    out[order] = adj
+    return out
+
+
+def paired_finders(df: pd.DataFrame, a: str = "ik-restarts", b: str = "uniform-sampling") -> pd.DataFrame:
+    """The one pre-registered comparison: exact McNemar on success per wall, a vs b, per (beta, eps), Holm-adjusted."""
+    rows = []
+    for (beta, eps), g in df[df["config_label"].isin([a, b])].groupby(["beta", "eps"]):
+        s = g.pivot_table(index="seed", columns="config_label", values="solved", aggfunc="first").dropna()
+        if a not in s or b not in s:
+            continue
+        sa, sb = s[a].astype(bool), s[b].astype(bool)
+        counts = [int((sa & sb).sum()), int((sa & ~sb).sum()), int((~sa & sb).sum()), int((~sa & ~sb).sum())]
+        rows.append({"beta": beta, "eps": eps, "walls": len(s), "both": counts[0], f"only_{a}": counts[1],
+                     f"only_{b}": counts[2], "neither": counts[3], "p": mcnemar_exact(*counts)})
+    out = pd.DataFrame(rows)
+    if len(out):
+        out["p_holm"] = holm(out["p"])
+    return out
+
+
+def find_tables(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Every find table, by name."""
+    return {"success": success_table(df), "cost": cost_stats(df), "rate": rate_table(df),
+            "wall_difficulty": wall_difficulty_table(df), "false_positives": false_positive_table(df),
+            "slopes": scaling_slopes(df), "paired": paired_finders(df)}

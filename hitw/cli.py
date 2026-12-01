@@ -119,7 +119,7 @@ def cmd_check(args) -> int:
         if r["status"] == "unsupported":
             print(f"{head} unsupported ({r.get('note')}); not a failure")
             continue
-        clock = r.get("planner_wall_clock") or 0.0
+        clock = r.get("planner_wall_clock", r.get("search_time")) or 0.0
         if spec.task == "connect":
             d = r["min_signed_distance"]
             print(f"{head} {r['status']}" + (f" ({r['failure_label']})" if r["failure_label"] else "")
@@ -128,9 +128,9 @@ def cmd_check(args) -> int:
                      if d is not None else "n/a (no trajectory)")
                   + f"; planner {clock:.2f} s of {args.budget:g} s")
         else:
-            print(f"{head} {r['n_valid']} valid of {r['n_attempts']} candidates (stopped: {r['stopped']}); "
-                  f"first valid at attempt {r['first_valid_attempt']}; hidden pose valid {r['q_star_valid']}; "
-                  f"search {clock:.2f} s of {args.budget:g} s")
+            first = f"{r['time']:.2f} s" if r["solved"] else "none"
+            print(f"{head} {r['n_valid']} valid of {r['candidates']} candidates ({r['status']}); first valid at "
+                  f"{first}; hidden pose valid {r['q_star_valid']}; search {clock:.2f} s of {args.budget:g} s")
         if clock > OVERRUN_FACTOR * args.budget:
             print(f"{head} FAIL: the planner used {clock:.2f} s, more than {OVERRUN_FACTOR:g}x its budget")
             failed = True
@@ -149,8 +149,6 @@ def cmd_run(args) -> int:
     spec, cfg = resolve(args.planner, options)
     trials = grid([(args.planner, options)], parse_seeds(args.seeds), args.beta, args.eps, args.walls,
                   pose_mode=args.poses)
-    if args.budget_from:
-        trials = [dataclasses.replace(t, budget_from=args.budget_from) for t in trials]
     run_sweep(trials, args.out, cap=args.cap, startup_grace=args.startup_grace, workers=args.workers)
     print(f"results in {args.out}")
     return 0
@@ -167,8 +165,9 @@ def load_experiment(path: str | Path) -> dict:
         ``eps``, ``n_walls``, optional ``pose_mode``, "letter" by default)
         and one ``[[run]]`` table per run with
         ``planner``, optional ``config`` (a table of options), ``cap``
-        (seconds), ``budget_from`` (a reference run's config label) and any
-        grid key to override for this run.
+        (seconds) and any grid key to override for this run.  A wall_blind
+        find run becomes one nested trial per (seed, beta) over the eps list
+        (`hitw.sweep.grid`).
 
     Returns
     -------
@@ -179,13 +178,12 @@ def load_experiment(path: str | Path) -> dict:
     Raises
     ------
     ValueError
-        If a run is malformed, two runs share a config label, or a
-        budget_from names no find run of the file.
+        If a run is malformed or two runs share a config label.
     """
     from .sweep import grid
     spec = tomllib.loads(Path(path).read_text())
     base = spec.get("grid", {})
-    allowed = {"planner", "config", "cap", "budget_from", "seeds", "betas", "eps", "n_walls", "pose_mode"}
+    allowed = {"planner", "config", "cap", "seeds", "betas", "eps", "n_walls", "pose_mode"}
     trials, caps, counts, labels = [], {}, {}, {}
     for i, run in enumerate(spec.get("run", [])):
         extra = set(run) - allowed
@@ -202,17 +200,10 @@ def load_experiment(path: str | Path) -> dict:
         if label in labels:
             raise ValueError(f"{path}: runs {labels[label]} and {i + 1} are both {label!r}")
         labels[label] = i + 1
-        if "budget_from" in run:
-            ts = [dataclasses.replace(t, budget_from=run["budget_from"]) for t in ts]
         if "cap" in run:
             caps[label] = float(run["cap"])
         trials += ts
         counts[label] = len(ts)
-    finds = {t.config_label for t in trials if t.task == "find"}
-    for t in trials:
-        if t.budget_from is not None and (t.task != "find" or t.budget_from not in finds):
-            raise ValueError(f"{path}: {t.config_label} takes its budget from {t.budget_from!r}, "
-                             f"which is not a find run of the file (find runs: {sorted(finds)})")
     return {"trials": trials, "caps": caps, "counts": counts, "out": spec.get("out"),
             "workers": int(spec.get("workers", 4)), "startup_grace": float(spec.get("startup_grace", 30.0))}
 
@@ -225,12 +216,12 @@ def cmd_sweep(args) -> int:
     if not out:
         raise SystemExit(f"{args.experiment} has no 'out'; pass --out")
     print(f"{args.experiment}: {len(exp['trials'])} trials -> {out}")
-    sources = {t.config_label: t.budget_from for t in exp["trials"]}
+    nested = {t.config_label: len(t.eps_group) for t in exp["trials"] if t.eps_group}
     for label, n in exp["counts"].items():
         cap = exp["caps"].get(label)
-        budget = (f"equal to {sources[label]}'s search time" if sources[label]
-                  else "unlimited" if cap is None else f"{cap:g} s")
-        print(f"  {label:32s} {n:6d} trials, budget {budget}")
+        budget = "unlimited" if cap is None else f"{cap:g} s"
+        how = f" (each graded at {nested[label]} eps)" if label in nested else ""
+        print(f"  {label:32s} {n:6d} trials{how}, budget {budget}")
     if args.dry_run:
         return 0
     run_sweep(exp["trials"], out, cap=exp["caps"], startup_grace=exp["startup_grace"],
@@ -263,8 +254,8 @@ def cmd_analyze(args) -> int:
     """Print and write the summary tables and the audit of a results file."""
     import pandas as pd
 
-    from .analysis import (audit, complementarity, find_frame, nontrivial_fraction, paired_table, results_frame,
-                           summarize, summarize_find)
+    from .analysis import (audit, complementarity, find_runs, find_tables, nontrivial_fraction, paired_table,
+                           results_frame, summarize)
     path = Path(args.results)
     load_planner_sources(path)
     out = Path(args.out) if args.out else path.parent
@@ -301,13 +292,13 @@ def cmd_analyze(args) -> int:
         print("  budget overruns per run:")
         print(a["overruns"].to_string(**fmt))
         print("  caveats:\n" + "\n".join("    " + line for line in a["caveats"].splitlines()))
-    fd = find_frame(path)
+    fd = find_runs(path)
     if len(fd):
-        fs = summarize_find(fd)
-        print(fs[["display", "beta", "eps", "trials", "valid", "attempts", "p", "lo", "hi", "upper95",
-                  "p_within_K"]].to_string(index=False, float_format=lambda v: f"{v:.3g}"))
-        written.append(out / f"{path.stem}_find_summary.csv")
-        fs.to_csv(written[-1], index=False)
+        for name, t in find_tables(fd).items():
+            print(f"\nfind: {name}")
+            print(t.to_string(**fmt) if len(t) else "  (none)")
+            written.append(out / f"{path.stem}_find_{name}.csv")
+            t.to_csv(written[-1], index=False)
     if not written:
         print(f"{path}: no records")
         return 1
@@ -429,7 +420,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seeds", default="0-9", help="e.g. 0-99 or 0,1,5")
     p.add_argument("--out", default="results.jsonl")
     p.add_argument("--cap", type=float, default=None, help="planner budget, s")
-    p.add_argument("--budget-from", default=None, help="find runs: take the budget from this run's records in --out")
     p.add_argument("--startup-grace", type=float, default=30.0)
     p.add_argument("--workers", type=int, default=4)
     p.set_defaults(func=cmd_run)

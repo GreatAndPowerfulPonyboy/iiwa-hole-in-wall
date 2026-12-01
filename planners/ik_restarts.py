@@ -1,7 +1,8 @@
 """ik-restarts: a finder for the find task by nonlinear inverse kinematics.
 
 Drake's InverseKinematics on the wall welded at the arm plane, solved by
-SNOPT from K uniformly random initial guesses under
+SNOPT from uniformly random initial guesses, restarting until the budget
+expires (K, the restart cap, is effectively unbounded by default), under
 AddMinimumDistanceLowerBoundConstraint(bound), bound = eps / 2 by default:
 with bound = eps the feasible set is the 0.07 mm of realized slack around
 the configuration the opening was cut for.  The constraint covers wall pairs
@@ -20,7 +21,7 @@ from pydrake.all import InverseKinematics, SnoptSolver, SolverOptions
 
 from hitw.api import Budget, Services, WallView, planner
 
-K_DEFAULT = 30
+K_DEFAULT = 1_000_000      # effectively unbounded: the wall-clock budget ends the search
 BOUND_FACTOR = 0.5
 MAJOR_ITERATIONS = 200
 INFLUENCE_OFFSET = 0.01     # m, MinimumDistanceLowerBoundConstraint influence_distance_offset
@@ -33,7 +34,7 @@ class IkRestartsConfig:
     Parameters
     ----------
     K : int
-        Restarts.
+        Restart cap; by default the budget ends the search first.
     bound_factor : float
         IK minimum-distance bound as a fraction of eps.
     major_iterations : int

@@ -424,6 +424,9 @@ class PlannerSpec:
         Name for plots and tables.
     supports_beta_positive : bool
         Whether the planner handles beta > 0 (seven free joints).
+    wall_blind : bool
+        A finder whose candidates do not depend on the wall, so one run is
+        graded against every eps (`hitw.harness.find_trial`).
     """
 
     id: str
@@ -432,6 +435,7 @@ class PlannerSpec:
     config: type
     display_name: str
     supports_beta_positive: bool
+    wall_blind: bool = False
 
     def make_config(self, overrides: Mapping[str, Any] | Any | None = None):
         """Resolve this planner's config from its defaults and `overrides`.
@@ -551,7 +555,7 @@ def parse_ref(ref: str) -> tuple[str, dict[str, str]]:
 
 
 def planner(id: str, *, task: str, config: type | None = None, display_name: str | None = None,
-            supports_beta_positive: bool = True):
+            supports_beta_positive: bool = True, wall_blind: bool = False):
     """Register a planner function under `id`.
 
     A connect planner is called as ``plan(seq, svc, budget, rng, cfg)`` and
@@ -578,6 +582,10 @@ def planner(id: str, *, task: str, config: type | None = None, display_name: str
         Name for plots and tables; defaults to `id`.
     supports_beta_positive : bool
         False if the planner only handles beta = 0.
+    wall_blind : bool
+        True for a finder whose candidates never depend on the wall (e.g.
+        uniform sampling): the sweep runs it once per (seed, beta) and grades
+        it against every eps.
 
     Returns
     -------
@@ -610,7 +618,8 @@ def planner(id: str, *, task: str, config: type | None = None, display_name: str
         if old is not None and (old.func.__module__, old.func.__qualname__) != (func.__module__, func.__qualname__):
             raise ValueError(f"planner id {id!r} is already registered by {old.func.__module__}.{old.func.__qualname__}")
         _REGISTRY[id] = PlannerSpec(id=id, task=task, func=func, config=config, display_name=display_name or id,
-                                    supports_beta_positive=supports_beta_positive)
+                                    supports_beta_positive=supports_beta_positive,
+                                    wall_blind=bool(wall_blind) and task == "find")
         return func
     return register
 

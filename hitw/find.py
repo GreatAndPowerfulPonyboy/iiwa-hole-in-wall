@@ -20,7 +20,8 @@ from . import params
 from .scene import Scene, in_collision, min_distance
 
 
-def validate(check_scene: Scene, q_full: np.ndarray, beta: float) -> tuple[bool, float | None]:
+def validate(check_scene: Scene, q_full: np.ndarray, beta: float,
+             counts: dict | None = None) -> tuple[bool, float | None]:
     """Check a candidate as `is_valid` does, skipping the distance query when it collides.
 
     Parameters
@@ -31,6 +32,9 @@ def validate(check_scene: Scene, q_full: np.ndarray, beta: float) -> tuple[bool,
         Candidate joint vector in radians.
     beta : float
         Roll band in radians.
+    counts : dict, optional
+        Query counters, incremented in place: ``collision_checks`` (boolean
+        collision queries) and ``distance_evals`` (signed-distance queries).
 
     Returns
     -------
@@ -50,8 +54,12 @@ def validate(check_scene: Scene, q_full: np.ndarray, beta: float) -> tuple[bool,
     q_full = np.asarray(q_full, dtype=float).ravel()
     if any(abs(q_full[j]) > beta + 1e-6 for j in params.ROLL_JOINTS):
         return False, None
+    if counts is not None:
+        counts["collision_checks"] = counts.get("collision_checks", 0) + 1
     if in_collision(check_scene, q_full, 0.0):
         return False, None
+    if counts is not None:
+        counts["distance_evals"] = counts.get("distance_evals", 0) + 1
     d = min_distance(check_scene, q_full, 0.0, cap=0.1)
     return bool(d >= 0.0), float(d)
 

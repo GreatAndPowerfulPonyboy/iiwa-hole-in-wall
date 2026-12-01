@@ -1,36 +1,30 @@
 """Figures for the paper from results files.
 
-Connect task:
-  success_vs_eps.png     dense re-check success rate vs eps, Wilson 95%, one panel per (beta, walls)
-  planner_time.png       median planner time (solve + region build) on successes vs eps, IQR band
-  easy_vs_hard.png       success, median planner time and failure modes on easy problems
+Connect task (with --connect):
+  success_vs_eps.pdf     dense re-check success rate vs eps, Wilson 95%, one panel per (beta, walls)
+  planner_time.pdf       median planner time (solve + region build) on successes vs eps, IQR band
+  easy_vs_hard.pdf       success, median planner time and failure modes on easy problems
                          (linear_feasible) vs hard ones, at the (beta, eps) with the most problems
-  difficulty_curves.png  success vs binned velocity_utilization and linear_min_distance
-  beta_scaling.png       success, median planner time (IRIS region build drawn separately) and
+  difficulty_curves.pdf  success vs binned velocity_utilization and linear_min_distance
+  beta_scaling.pdf       success, median planner time (IRIS region build drawn separately) and
                          collision checks vs beta, one row per eps
-  failure_modes.png      100% stacked failure buckets vs eps, one panel per (beta, run)
-  ecdf_connect.png       fraction solved vs planner time (log), one panel per (beta, eps); IRIS + GCS
+  failure_modes.pdf      100% stacked failure buckets vs eps, one panel per (beta, run)
+  ecdf_connect.pdf       fraction solved vs planner time (log), one panel per (beta, eps); IRIS + GCS
                          drawn twice, total and online (GCS solve only)
-  pareto_common.png      median and IQR of path length and of min distance vs time to success, on
+  pareto_common.pdf      median and IQR of path length and of min distance vs time to success, on
                          the problems every compared run solved; second row without the weakest runs
-  smoothness.png         peak joint speed and acceleration on the same common problems
-  iris_margin.png        IRIS window region effective radius V^(1/d) and region build time vs eps / rho,
+  smoothness.pdf         peak joint speed and acceleration on the same common problems
+  iris_margin.pdf        IRIS window region effective radius V^(1/d) and region build time vs eps / rho,
                          scaled vs default margin
-  complementarity.png    percent of shared problems run A solved and run B did not
-Find task:
-  find_vs_eps.png        probability of a valid configuration per attempt vs eps, Wilson 95%
-  find_scaling.png       hit rate of the uniform-sampling run with the most attempts vs eps (log-log)
-                         with eps^3 and eps^7 guides, and
-                         the IK restarts' false-positive rate vs eps
-  ecdf_find.png          Kaplan-Meier fraction of walls solved vs search time, one panel per (beta, eps)
-  find_difficulty.png    walls solved vs binned opening area and eps / rho
-  beta_scaling_find.png  walls solved and attempts vs beta
+  complementarity.pdf    percent of shared problems run A solved and run B did not
+Find task (default; scripts/find_plots.py lists them): find_*.pdf
 
 Every figure is skipped when its inputs are absent, so a small file draws what it can.
 Long-budget reference runs (analysis.REFERENCE_LABELS) count toward known solvability
 but are left out of the comparisons.
 
-Run:  python3 scripts/figures.py results/main.jsonl results/find.jsonl --out figures/
+Run:  python3 scripts/figures.py results/find_main.jsonl --out figures/
+      python3 scripts/figures.py results/pilot.jsonl --connect --out figures/
 """
 
 import argparse
@@ -38,6 +32,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))          # find_plots
 
 import matplotlib
 
@@ -48,8 +43,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from hitw.analysis import (BUCKETS, REFERENCE_LABELS, check_rng_schemes, common_solved,  # noqa: E402
-                           complementarity, connect_frame, counted, display_label, failure_buckets, find_frame,
-                           km_ecdf, planner_time, summarize, summarize_find, supported, wilson)
+                           complementarity, connect_frame, counted, display_label, failure_buckets, find_runs,
+                           planner_time, summarize, supported, wilson)
 from hitw.cli import load_planner_sources  # noqa: E402
 from hitw.harness import load_results  # noqa: E402
 
@@ -79,12 +74,16 @@ class Runs:
         self.slot, self.variant = {}, {}
         for c in self.order:
             m = self.method[c]
-            self.slot[c] = FAMILY[m] if m in FAMILY else min(5 + others.index(m), len(SLOTS) - 1)
+            free = [i for i in range(len(SLOTS)) if i not in FAMILY.values()]
+            k = others.index(m) if m not in FAMILY else 0
+            self.slot[c] = FAMILY[m] if m in FAMILY else free[k] if k < len(free) else len(SLOTS) + k - len(free)
             siblings = [x for x in self.order if self.method[x] == m]
             self.variant[c] = siblings.index(c) % len(LINESTYLES)
 
     def color(self, c):
-        return SLOTS[self.slot[c]]
+        """The planner family's slot; an unknown planner gets its own colour after the fixed slots."""
+        i = self.slot[c]
+        return SLOTS[i] if i < len(SLOTS) else plt.get_cmap("tab20b")((i - len(SLOTS)) % 20)
 
     def ls(self, c):
         return LINESTYLES[self.variant[c]]
@@ -548,158 +547,25 @@ def complementarity_map(df: pd.DataFrame, runs: Runs, path: Path) -> Path | None
     return save(fig, path, "Complementarity: problems one run solves that another does not")
 
 
-# --- find -------------------------------------------------------------------------------------
-
-def find_vs_eps(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
-    summ = summarize_find(fd)
-    summ = summ[summ["attempts"] > 0]
-    if not len(summ):
-        return None
-    betas = sorted(summ["beta"].unique())
-    unit = {"ik-restarts": "per restart", "uniform-sampling": "per sample"}
-    fig, axes = grid_axes(1, len(betas), 4.4, 4.0, sharey=True)
-    for ax, b in zip(axes[0], betas):
-        for lab in [c for c in runs.order if c in set(summ["config_label"])]:
-            g = summ[(summ["beta"] == b) & (summ["config_label"] == lab)].sort_values("eps")
-            if not len(g):
-                continue
-            name = runs.name(lab) + (f" ({unit[runs.method[lab]]})" if runs.method[lab] in unit else "")
-            x, p, lo, hi = 1e3 * g["eps"].values, g["p"].values, g["lo"].values, g["hi"].values
-            hit = p > 0
-            if hit.any():
-                ax.errorbar(x[hit], p[hit], yerr=[np.maximum(0, p[hit] - lo[hit]), np.maximum(0, hi[hit] - p[hit])],
-                            capsize=3, **(runs.line_kw(lab) | {"label": name}))
-            if (~hit).any():
-                ax.plot(x[~hit], (3.0 / g["attempts"].values)[~hit], ls="none", marker="v", ms=8, mfc="none",
-                        mec=runs.color(lab), mew=2, label=f"{name}: 0 hits, 95% upper bound")
-        style(ax, "clearance eps (mm)", "probability of a valid crossing" if ax is axes[0][0] else "",
-              f"beta = {b:g} ({3 if b == 0 else 7} free joints)", logy=True, eps_axis=True)
-    legend_below(fig, axes, ncol=2)
-    return save(fig, path, "Find task: probability per attempt (Wilson 95%)")
-
-
-def find_scaling(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
-    summ = summarize_find(fd)
-    sampling = summ[summ["method"] == "uniform-sampling"]
-    # the uniform-sampling run with the most attempts estimates the hit rate best
-    best = sampling.groupby("config_label")["attempts"].sum().idxmax() if len(sampling) else None
-    us = sampling[(sampling["config_label"] == best) & (sampling["valid"] > 0)]
-    ik = fd[(fd["method"] == "ik-restarts") & fd["reported"].notna()]
-    if not len(us) and not len(ik):
-        return None
-    fig, axes = grid_axes(1, 2, 4.6, 3.8)
-    ax = axes[0][0]
-    betas = sorted(summ["beta"].unique())
-    for k, b in enumerate(betas):
-        g = us[us["beta"] == b].sort_values("eps")
-        if len(g):
-            ax.errorbar(1e3 * g["eps"], g["p"], yerr=[g["p"] - g["lo"], g["hi"] - g["p"]], color=SLOTS[k],
-                        marker=MARKERS[k % 4], lw=2, capsize=3, label=f"beta = {b:g}")
-    if len(us):
-        e0, p0 = 1e3 * us["eps"].max(), us.loc[us["eps"].idxmax(), "p"]
-        xs = np.geomspace(2, 20, 20)
-        for power, lsty in ((3, "--"), (7, ":")):
-            ax.plot(xs, p0 * (xs / e0) ** power, color=TEXT2, ls=lsty, lw=1, label=f"eps^{power}")
-    style(ax, "clearance eps (mm)", "uniform-sampling hit rate",
-          f"{runs.name(best)}: hit rate (Wilson 95%)" if best else "hit rate", logy=True, eps_axis=True)
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False, fontsize=8)
-    else:
-        ax.text(0.5, 0.5, "no valid samples", transform=ax.transAxes, ha="center", color=TEXT2)
-    ax = axes[0][1]
-    if len(ik):
-        for k, b in enumerate(betas):
-            g = ik[ik["beta"] == b].groupby("eps")[["false_pos", "reported"]].sum()
-            g = g[g["reported"] > 0]
-            if len(g):
-                ax.plot(1e3 * g.index, g["false_pos"] / g["reported"], color=SLOTS[k], marker=MARKERS[k % 4], lw=2,
-                        label=f"beta = {b:g}")
-        ax.set_ylim(-0.03, 1.03)
-        if ax.get_legend_handles_labels()[0]:
-            ax.legend(frameon=False, fontsize=8)
-    style(ax, "clearance eps (mm)", "false positives / reported successes", "IK restarts: SNOPT false positives",
-          eps_axis=True)
-    return save(fig, path, "Find task scaling with clearance (guides: eps^3 for 3 free joints, eps^7 for 7)")
-
-
-def ecdf_find(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
-    if not len(fd):
-        return None
-    betas, epss = sorted(fd["beta"].unique()), sorted(fd["eps"].unique(), reverse=True)
-    fig, axes = grid_axes(len(betas), len(epss), 3.0, 2.8, sharex=True, sharey=True)
-    drawn = False
-    for r, b in enumerate(betas):
-        for c, e in enumerate(epss):
-            ax, sel = axes[r][c], fd[(fd["beta"] == b) & (fd["eps"] == e)]
-            for lab in [x for x in runs.order if x in set(sel["config_label"])]:
-                g = sel[sel["config_label"] == lab]
-                observed = g["time_to_first_valid"].notna().values
-                times = np.where(observed, g["time_to_first_valid"].fillna(0), g["search_time"]).astype(float)
-                t, f = km_ecdf(times, observed)
-                if len(t):
-                    drawn = True
-                    ax.step(np.concatenate([[t[0]], t]), np.concatenate([[0.0], f]), where="post",
-                            **(runs.line_kw(lab) | {"marker": None}))
-            ax.set_ylim(0, 1.02)
-            style(ax, "search time, s" if r == len(betas) - 1 else "", "fraction of walls solved" if c == 0 else "",
-                  panel_title(b, eps=e), logx=True)
-    if not drawn:
-        plt.close(fig)
-        return None
-    legend_below(fig, axes)
-    return save(fig, path, "Find task: fraction of walls with a valid crossing by search time (Kaplan-Meier)")
-
-
-def find_difficulty(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
-    fd = fd.assign(success=fd["n_valid"] > 0) if len(fd) else fd
-    if not len(fd):
-        return None
-    fig, axes = grid_axes(1, 2, 4.6, 3.8)
-    a = _binned_success(axes[0][0], fd, runs, "opening_area", 4, "opening area, m^2 (quartile bins)", "opening size")
-    b = _binned_success(axes[0][1], fd, runs, "eps_over_rho", 4, "eps / rho, rad (quartile bins)",
-                        "configuration-space clearance")
-    if not (a or b):
-        plt.close(fig)
-        return None
-    for ax in axes[0]:
-        ax.set_ylabel("fraction of walls solved", color=TEXT2)
-    legend_below(fig, axes)
-    return save(fig, path, "Find task: walls solved vs wall difficulty")
-
-
-def beta_scaling_find(fd: pd.DataFrame, runs: Runs, path: Path) -> Path | None:
-    if not len(fd) or fd["beta"].nunique() < 2:
-        return None
-    fig, axes = grid_axes(1, 2, 4.6, 3.8)
-    for lab in [c for c in runs.order if c in set(fd["config_label"])]:
-        g = fd[fd["config_label"] == lab].groupby("beta")
-        solved, attempts = g["n_valid"].apply(lambda s: (s > 0).mean()), g["n_attempts"].median()
-        axes[0][0].plot(solved.index, solved.values, **runs.line_kw(lab))
-        axes[0][1].plot(attempts.index, attempts.values, **runs.line_kw(lab))
-    axes[0][0].set_ylim(-0.03, 1.03)
-    style(axes[0][0], "beta (rad)", "fraction of walls solved", "success")
-    style(axes[0][1], "beta (rad)", "median attempts per wall", "effort", logy=True)
-    legend_below(fig, axes)
-    return save(fig, path, "Find task: scaling from planar to 7-DOF on shared base poses")
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("results", nargs="+", help="results files (connect and/or find records)")
-    ap.add_argument("--out", default="figures", help="directory for the PNGs")
+    ap.add_argument("--out", default="figures", help="directory for the PDFs")
+    ap.add_argument("--connect", action="store_true", help="also draw the connect-task figures")
     args = ap.parse_args(argv)
     out = Path(args.out)
     records = []
     for p in args.results:
         load_planner_sources(Path(p))
         records += load_results(p)
-    connect = connect_frame([r for r in records if r["task"] == "connect"])
-    find = pd.concat([d for d in (find_frame(p) for p in args.results) if len(d)], ignore_index=True) \
-        if any(r["task"] == "find" for r in records) else pd.DataFrame()
-    for frame in (connect, find):
-        check_rng_schemes(frame)
     written = []
+    find = find_runs(records)
+    if len(find):
+        from find_plots import find_figures
+        written += find_figures(find, out)
+    connect = connect_frame([r for r in records if r["task"] == "connect"]) if args.connect else pd.DataFrame()
     if len(connect):
+        check_rng_schemes(connect)
         runs = Runs(connect)
         for fn, name in ((success_vs_eps, "success_vs_eps"), (planner_time_vs_eps, "planner_time"),
                          (easy_vs_hard, "easy_vs_hard"), (difficulty_curves, "difficulty_curves"),
@@ -707,12 +573,7 @@ def main(argv: list[str] | None = None) -> int:
                          (ecdf_connect, "ecdf_connect"), (pareto_common, "pareto_common"),
                          (smoothness, "smoothness"), (iris_margin, "iris_margin"),
                          (complementarity_map, "complementarity")):
-            written.append(fn(connect, runs, out / f"{name}.png"))
-    if len(find):
-        runs = Runs(find)
-        for fn, name in ((find_vs_eps, "find_vs_eps"), (find_scaling, "find_scaling"), (ecdf_find, "ecdf_find"),
-                         (find_difficulty, "find_difficulty"), (beta_scaling_find, "beta_scaling_find")):
-            written.append(fn(find, runs, out / f"{name}.png"))
+            written.append(fn(connect, runs, out / f"{name}.pdf"))
     written = [p for p in written if p is not None]
     print("\n".join(str(p) for p in written) or "no records")
     return 0 if written else 1

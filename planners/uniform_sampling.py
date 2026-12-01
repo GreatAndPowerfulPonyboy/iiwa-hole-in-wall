@@ -3,6 +3,8 @@
 Configurations drawn uniformly within the joint limits (roll joints within
 the beta band), up to max_samples; the budget usually ends the search first.
 Its hit rate measures the volume of the valid set, which shrinks with eps.
+The samples never depend on the wall (wall_blind), so the sweep grades one
+run against every eps of the grid at once.
 """
 
 from __future__ import annotations
@@ -29,7 +31,8 @@ class UniformSamplingConfig:
     max_samples: int = MAX_SAMPLES
 
 
-@planner("uniform-sampling", task="find", config=UniformSamplingConfig, display_name="Uniform sampling")
+@planner("uniform-sampling", task="find", config=UniformSamplingConfig, display_name="Uniform sampling",
+         wall_blind=True)
 def find_uniform_sampling(wall: WallView, svc: Services, budget: Budget, rng: np.random.Generator,
                           cfg: UniformSamplingConfig):
     """Propose configurations drawn uniformly within the joint limits.

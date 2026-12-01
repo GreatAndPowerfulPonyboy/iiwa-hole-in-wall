@@ -1,0 +1,23 @@
+# Find task, pilot: 4 walls, beta {0, 0.15}; checks the pipeline and timings
+# before find_main.toml.  Same budget and eps as the main sweep.
+#
+# Run:  python3 -m hitw sweep experiments/find_pilot.toml
+
+out = "results/find_pilot.jsonl"
+workers = 6
+startup_grace = 30.0
+
+[grid]
+seeds = "0-3"
+betas = [0.0, 0.15]
+eps = [0.02, 0.008, 0.003]
+n_walls = [1]
+pose_mode = "random"
+
+[[run]]
+planner = "ik-restarts"
+cap = 20.0
+
+[[run]]
+planner = "uniform-sampling"
+cap = 20.0
