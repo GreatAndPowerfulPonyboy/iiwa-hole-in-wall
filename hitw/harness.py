@@ -511,6 +511,7 @@ def find_crash_record(method: str, seed: int, beta: float, eps: float, cap: floa
     r = base_record(method, seed, beta, eps, 1, config, pose_mode)
     r.update({"status": "crashed", "solved": False, "time": cap, "budget": cap, "killed": killed,
               "candidates": None, "collision_checks": None, "distance_evals": None, "n_valid": None,
+              "finder_collision_checks": None, "finder_distance_evals": None,
               "progress": [], "error": error})
     return r
 
@@ -521,9 +522,14 @@ def find_trial(method: str, seed: int, beta: float, eps, *, config=None, cap: fl
 
     The harness validates every candidate the finder yields and logs each
     valid hit in ``progress`` as [time, candidate, collision_checks,
-    distance_evals, min_distance] (cumulative counts of the harness's own
-    validation queries).  ``time`` is the first hit, or the cap when there
-    is none within it.
+    distance_evals, min_distance, finder_collision_checks,
+    finder_distance_evals]: cumulative counts of the harness's own
+    validation queries, then of the queries the finder made through `svc`
+    before proposing that candidate.  The record's ``collision_checks`` and
+    ``distance_evals`` are the harness's totals and ``finder_*`` the
+    finder's.  ``time`` is the first hit, or the cap when there is none
+    within it.  In a nested run every eps is charged the finder's full
+    count, as a standalone run would be.
 
     With a list of eps (wall_blind finders only) one run is graded against
     the wall of each eps.  The walls are nested (same q*, opening = U
@@ -603,7 +609,8 @@ def find_trial(method: str, seed: int, beta: float, eps, *, config=None, cap: fl
                     valid, d = validate(cell["scene"], q, beta, c)
                     collided = d is None and in_band(q)
                 if valid:
-                    cell["progress"].append([clock.elapsed(), n, c["collision_checks"], c["distance_evals"], d])
+                    cell["progress"].append([clock.elapsed(), n, c["collision_checks"], c["distance_evals"], d,
+                                             svc.n_collision_checks, svc.n_distance_evals])
                 if info is not None:
                     cell["attempts"].append({**info, "valid": valid, "min_distance": d, "q": q.tolist()})
     finally:
@@ -615,7 +622,9 @@ def find_trial(method: str, seed: int, beta: float, eps, *, config=None, cap: fl
         solved = bool(prog) and (cap is None or prog[0][0] <= cap)
         r.update({"status": "found" if solved else stopped, "solved": solved,
                   "time": prog[0][0] if solved else (cap if cap is not None else search),
-                  "candidates": n, "n_valid": len(prog), **cell["counts"], "progress": prog,
+                  "candidates": n, "n_valid": len(prog), **cell["counts"],
+                  "finder_collision_checks": svc.n_collision_checks, "finder_distance_evals": svc.n_distance_evals,
+                  "progress": prog,
                   "search_time": search, "startup_time": startup, **_budget_fields(cap, search)})
         if cell["attempts"]:
             r["attempts"] = cell["attempts"]

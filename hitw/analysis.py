@@ -478,7 +478,9 @@ def _find_row(r: dict) -> dict | None:
         row = {"status": r["status"], "solved": r["solved"], "time": r["time"],
                "candidates": r["candidates"], "collision_checks": r["collision_checks"],
                "distance_evals": r["distance_evals"], "n_valid": r["n_valid"],
-               "first_checks": first[2] if first else np.nan,
+               "finder_collision_checks": r.get("finder_collision_checks", 0),
+               "finder_distance_evals": r.get("finder_distance_evals", 0),
+               "first_checks": first[2] + (first[5] if len(first) > 5 else 0) if first else np.nan,
                "first_min_distance": first[4] if first else np.nan}
     else:                                       # pre-progress format: first hit only, no harness counts
         if "n_attempts" not in r:
@@ -489,6 +491,7 @@ def _find_row(r: dict) -> dict | None:
                   else "budget_exhausted" if r.get("stopped") == "budget" else "sample_cap")
         row = {"status": status, "solved": solved, "time": t1 if solved else (budget or r["search_time"]),
                "candidates": r["n_attempts"], "collision_checks": np.nan, "distance_evals": np.nan,
+               "finder_collision_checks": np.nan, "finder_distance_evals": np.nan,
                "n_valid": r["n_valid"], "first_checks": np.nan,
                "first_min_distance": r.get("first_valid_min_distance") if solved else np.nan}
     return {"method": r["method"], "config_label": r["config_label"],
