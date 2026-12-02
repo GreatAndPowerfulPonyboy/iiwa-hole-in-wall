@@ -60,4 +60,16 @@ cap = 900.0
 
 [[run]]
 planner = "uniform-sampling"
-budget_from = "ik-restarts[K=5]"
+cap = 10.0
+
+[[run]]
+planner = "cma-es"
+cap = 10.0
+
+[[run]]
+planner = "gaussian"
+cap = 10.0
+
+[[run]]
+planner = "bridge-test"
+cap = 10.0

@@ -1,7 +1,7 @@
 # Find task, main sweep: 30 walls (seeds 0-29, random poses), eps {20, 8, 3} mm,
 # beta {0, 0.05, 0.15}, a 20 s wall-clock budget for every finder.
 # uniform-sampling is wall_blind, so it runs once per (seed, beta) and is graded
-# against all three eps walls.  270 + 90 runs, about 2.7 CPU-hours.
+# against all three eps walls.  270 + 90 + 3 x 270 (cma-es, gaussian, bridge-test) runs, about 8 CPU-hours.
 #
 # Run:  python3 -m hitw sweep experiments/find_main.toml
 
@@ -22,4 +22,16 @@ cap = 20.0
 
 [[run]]
 planner = "uniform-sampling"
+cap = 20.0
+
+[[run]]
+planner = "cma-es"
+cap = 20.0
+
+[[run]]
+planner = "gaussian"
+cap = 20.0
+
+[[run]]
+planner = "bridge-test"
 cap = 20.0
