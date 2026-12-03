@@ -59,15 +59,18 @@ def tables(df: pd.DataFrame) -> dict[str, tuple[pd.DataFrame, str]]:
         "time": (by_eps(t["cost"], lambda r: med_iqr(r.time_median, r.time_q1, r.time_q3)),
                  "Seconds to the first valid configuration, median [IQR] over solved walls (n solved in the "
                  "success table)."),
-        "checks": (by_eps(t["cost"], lambda r: med_iqr(r.checks_median, r.checks_q1, r.checks_q3)),
-                   "Collision checks to the first valid configuration, median [IQR] over solved walls."),
+        "checks": (by_eps(t["cost"], lambda r: med_iqr(r.queries_median, r.queries_q1, r.queries_q3)),
+                   "Geometry queries to the first valid configuration (collision checks + signed-distance "
+                   "queries, the finder's and the harness's), median [IQR] over solved walls.  A distance "
+                   "query costs about 20 collision checks; queries inside SNOPT (IK restarts) are not seen."),
         "clearance": (by_eps(t["cost"], lambda r: g(1e3 * r.clearance_median)),
                       "Clearance of the first valid configuration (min signed distance, mm), median over "
                       "solved walls."),
         "rate": (by_eps(t["rate"], lambda r: f"< {g(r.hi)}" if r.valid == 0
                         else f"{g(r.p)} [{g(r.lo)}, {g(r.hi)}]"),
                  f"Per-candidate hit probability p [Wilson 95% CI], pooled over {walls} walls; '< x' is the "
-                 "upper bound after zero hits."),
+                 "upper bound after zero hits.  Finders that pre-check their candidates are left out (p ~ 1 "
+                 "by construction)."),
         "expected_time": (by_eps(t["rate"], lambda r: f"> {g(r.expected_time_lo)}" if r.valid == 0
                                  else g(r.expected_time)),
                           "Expected seconds to a first valid configuration, (s per candidate) / p; '> x' uses the "
@@ -91,9 +94,19 @@ def tables(df: pd.DataFrame) -> dict[str, tuple[pd.DataFrame, str]]:
                          "are left out of the fit.")
     pr = t["paired"]
     if len(pr):
-        pr = pr.assign(eps=[f"{1e3 * e:g} mm" for e in pr.eps], p=pr.p.map(g), p_holm=pr.p_holm.map(g))
-        out["paired"] = (pr, "Pre-registered comparison, success per wall: exact McNemar, Holm-adjusted over "
-                             "cells.")
+        names = dict(zip(df["config_label"], df["finder"]))
+        pr = pr.assign(eps=[f"{1e3 * e:g} mm" for e in pr.eps], a=pr.a.map(names), b=pr.b.map(names),
+                       p=pr.p.map(g), p_holm=pr.p_holm.map(g))
+        cols = ["beta", "eps", "a", "b", "walls", "both", "only_a", "only_b", "neither", "p", "p_holm"]
+        pre = pr[pr["pre_registered"]][cols]
+        if len(pre):
+            out["paired"] = (pre, "Pre-registered comparison, success per wall: exact McNemar, Holm-adjusted "
+                                  "over its cells.")
+        rest = pr[~pr["pre_registered"]]
+        sig = rest[rest["p_holm"].astype(float) < 0.05][cols]
+        out["paired_all"] = (sig, f"Exploratory pairs, success per wall: exact McNemar, Holm-adjusted over all "
+                                  f"{len(rest)} exploratory tests; the {len(sig)} with adjusted p < 0.05 "
+                                  "(every pair in paired.csv).")
     return out
 
 

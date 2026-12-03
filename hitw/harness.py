@@ -616,6 +616,8 @@ def find_trial(method: str, seed: int, beta: float, eps, *, config=None, cap: fl
     finally:
         candidates.close()
     search = clock.elapsed()
+    if stopped == "sample_cap" and clock.expired():
+        stopped = "budget_exhausted"        # the finder returned because it saw the budget expire
 
     for r, cell in zip(recs, cells):
         prog = cell["progress"]

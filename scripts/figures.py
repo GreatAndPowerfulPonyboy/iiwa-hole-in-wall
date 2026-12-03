@@ -51,8 +51,13 @@ from hitw.harness import load_results  # noqa: E402
 # Categorical slots in fixed order (validated light-mode palette).  A planner family keeps
 # one hue; its config variants differ by line style and marker.
 SLOTS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
-FAMILY = {"kto": 0, "gcs-box": 1, "iris-gcs": 2, "rrt-connect": 3, "linear": 4, "ik-restarts": 0,
-          "uniform-sampling": 1}
+FAMILY = {"kto": 0, "gcs-box": 1, "iris-gcs": 2, "rrt-connect": 3, "linear": 4,
+          # find: blue, orange, aqua, violet, magenta, in this order (scripts/validate_palette.js passes it on
+          # adjacent pairs; no five hues pass all pairs, so each finder also has its own marker)
+          "ik-restarts": 0, "cma-es": 1, "uniform-sampling": 2, "gaussian": 6, "bridge-test": 4}
+# Legend order where it differs from the slot order: the find finders from most to least wall information.
+RANK = {"ik-restarts": 0, "cma-es": 1, "uniform-sampling": 2, "gaussian": 3, "bridge-test": 4}
+METHOD_MARKER = {"ik-restarts": "o", "cma-es": "s", "uniform-sampling": "^", "gaussian": "D", "bridge-test": "v"}
 LINESTYLES = ("-", "--", ":", "-.")
 MARKERS = ("o", "s", "^", "D")
 TEXT, TEXT2, GRID = "#0b0b0b", "#52514e", "#e6e5e1"
@@ -69,7 +74,7 @@ class Runs:
         self.method = {c: m for m, c in pairs}
 
         def family(m):
-            return FAMILY[m] if m in FAMILY else 10 + others.index(m)
+            return RANK.get(m, FAMILY[m]) if m in FAMILY else 10 + others.index(m)
         self.order = sorted((c for _, c in pairs), key=lambda c: (family(self.method[c]), c != self.method[c], c))
         self.slot, self.variant = {}, {}
         for c in self.order:
@@ -89,7 +94,9 @@ class Runs:
         return LINESTYLES[self.variant[c]]
 
     def marker(self, c):
-        return MARKERS[self.variant[c]]
+        """The finder's own marker for its first config (hue x shape); config variants take the generic ones."""
+        m = self.method[c]
+        return METHOD_MARKER[m] if m in METHOD_MARKER and self.variant[c] == 0 else MARKERS[self.variant[c]]
 
     def name(self, c):
         return display_label(self.method[c], c)
@@ -131,7 +138,7 @@ def style(ax, xlabel: str = "", ylabel: str = "", title: str = "", *, logx=False
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
         ax.spines[s].set_color(GRID)
-    ax.tick_params(colors=TEXT2, length=0)
+    ax.tick_params(which="both", colors=TEXT2, length=0)
     ax.grid(True, axis="y", color=GRID, linewidth=0.8)
     ax.set_axisbelow(True)
 

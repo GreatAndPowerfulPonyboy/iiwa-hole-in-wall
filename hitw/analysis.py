@@ -481,7 +481,10 @@ def _find_row(r: dict) -> dict | None:
                "finder_collision_checks": r.get("finder_collision_checks", 0),
                "finder_distance_evals": r.get("finder_distance_evals", 0),
                "first_checks": first[2] + (first[5] if len(first) > 5 else 0) if first else np.nan,
+               "first_distance_evals": first[3] + (first[6] if len(first) > 6 else 0) if first else np.nan,
                "first_min_distance": first[4] if first else np.nan}
+        if row["status"] == "sample_cap" and r.get("budget") is not None and r["search_time"] >= r["budget"]:
+            row["status"] = "budget_exhausted"      # a finder that stopped itself on budget.expired()
     else:                                       # pre-progress format: first hit only, no harness counts
         if "n_attempts" not in r:
             return None
@@ -492,7 +495,7 @@ def _find_row(r: dict) -> dict | None:
         row = {"status": status, "solved": solved, "time": t1 if solved else (budget or r["search_time"]),
                "candidates": r["n_attempts"], "collision_checks": np.nan, "distance_evals": np.nan,
                "finder_collision_checks": np.nan, "finder_distance_evals": np.nan,
-               "n_valid": r["n_valid"], "first_checks": np.nan,
+               "n_valid": r["n_valid"], "first_checks": np.nan, "first_distance_evals": np.nan,
                "first_min_distance": r.get("first_valid_min_distance") if solved else np.nan}
     return {"method": r["method"], "config_label": r["config_label"],
             "finder": display_label(r["method"], r["config_label"]), "rng_scheme": r["rng_scheme"],
@@ -504,11 +507,22 @@ def _find_row(r: dict) -> dict | None:
 
 
 def find_runs(source) -> pd.DataFrame:
-    """Tidy frame of find runs, one row per record, from a results path or a list of records."""
+    """Tidy frame of find runs, one row per record, from a results path or a list of records.
+
+    ``first_queries`` is the geometry queries to the first hit, collision
+    checks plus signed-distance queries, the finder's and the harness's.
+    ``filters`` marks a run whose finder queried the wall before proposing
+    (cma-es, gaussian, bridge-test): it proposes only configurations it
+    already found clear, so its per-candidate hit probability is about 1 by
+    construction and is left out of the rate tables.
+    """
     records = load_results(source) if isinstance(source, (str, Path)) else source
     df = pd.DataFrame([row for row in map(_find_row, records) if row is not None])
     check_rng_schemes(df)
     if len(df):
+        df["first_queries"] = df["first_checks"] + df["first_distance_evals"]
+        own = df["finder_collision_checks"].fillna(0) + df["finder_distance_evals"].fillna(0)
+        df["filters"] = (own > 0).groupby(df["config_label"]).transform("any")
         mixed = df.groupby("config_label")["planner_config"].nunique()
         if (mixed > 1).any():
             raise ValueError(f"{list(mixed[mixed > 1].index)} label runs with different configs "
@@ -549,6 +563,9 @@ def cost_stats(df: pd.DataFrame) -> pd.DataFrame:
                      "time_median": q(s["time"], .5), "time_q1": q(s["time"], .25), "time_q3": q(s["time"], .75),
                      "checks_median": q(s["first_checks"], .5), "checks_q1": q(s["first_checks"], .25),
                      "checks_q3": q(s["first_checks"], .75),
+                     "distance_median": q(s["first_distance_evals"], .5),
+                     "queries_median": q(s["first_queries"], .5), "queries_q1": q(s["first_queries"], .25),
+                     "queries_q3": q(s["first_queries"], .75),
                      "clearance_median": q(s["first_min_distance"], .5)})
     return pd.DataFrame(rows)
 
@@ -559,10 +576,11 @@ def rate_table(df: pd.DataFrame) -> pd.DataFrame:
     p = valid / candidates with a Wilson 95% CI (after zero hits `hi` is the
     bound).  expected_time = (search time per candidate) / p, undefined
     without a hit; expected_time_lo = (search time per candidate) / hi is a
-    lower bound that always exists.
+    lower bound that always exists.  Runs that filter their candidates
+    (``filters``) are left out: their p is about 1 by construction.
     """
     rows = []
-    for key, g in df.groupby(FIND_CELL):
+    for key, g in _unfiltered(df).groupby(FIND_CELL):
         k, n = int(g["n_valid"].sum()), int(g["candidates"].sum())
         p, lo, hi = wilson(k, n)
         per_cand = g["search_time"].sum() / n if n else np.nan
@@ -572,10 +590,15 @@ def rate_table(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _unfiltered(df: pd.DataFrame) -> pd.DataFrame:
+    """The runs whose candidates are proposals, not pre-checked survivors (see `find_runs`)."""
+    return df[~df["filters"]] if "filters" in df else df
+
+
 def wall_difficulty_table(df: pd.DataFrame) -> pd.DataFrame:
-    """Static difficulty: the spread over walls of each wall's own hit probability p_wall, per cell."""
+    """Static difficulty: the spread over walls of each wall's own hit probability p_wall, per cell (unfiltered runs)."""
     rows = []
-    for key, g in df.groupby(FIND_CELL):
+    for key, g in _unfiltered(df).groupby(FIND_CELL):
         pw = g["n_valid"] / g["candidates"].where(g["candidates"] > 0)
         rows.append({**dict(zip(FIND_CELL, key)), "finder": g["finder"].iloc[0], "walls": len(g),
                      "p_wall_median": float(pw.median()), "p_wall_q1": float(pw.quantile(.25)),
@@ -608,7 +631,7 @@ def scaling_slopes(df: pd.DataFrame, n_boot: int = 2000, boot_seed: int = 0) -> 
     """
     rng = np.random.default_rng(boot_seed)
     rows = []
-    for (m, c, b), g in df.groupby(["method", "config_label", "beta"]):
+    for (m, c, b), g in _unfiltered(df).groupby(["method", "config_label", "beta"]):
         tab = g.pivot_table(index="seed", columns="eps", values=["n_valid", "candidates"], aggfunc="sum")
         valid, cands = tab["n_valid"].fillna(0).to_numpy(), tab["candidates"].fillna(0).to_numpy()
         eps = tab["n_valid"].columns.to_numpy(float)
@@ -640,20 +663,39 @@ def holm(pvalues) -> np.ndarray:
     return out
 
 
-def paired_finders(df: pd.DataFrame, a: str = "ik-restarts", b: str = "uniform-sampling") -> pd.DataFrame:
-    """The one pre-registered comparison: exact McNemar on success per wall, a vs b, per (beta, eps), Holm-adjusted."""
+PRE_REGISTERED = ("ik-restarts", "uniform-sampling")
+
+
+def paired_finders(df: pd.DataFrame, labels: list[str] | None = None) -> pd.DataFrame:
+    """Exact McNemar on success per wall for every pair of runs, per (beta, eps).
+
+    The ik-restarts vs uniform-sampling comparison was fixed before the
+    sweep (``pre_registered``) and is Holm-adjusted over its own cells; the
+    other pairs are exploratory and Holm-adjusted together, so adding
+    finders never weakens the pre-registered test.
+    """
+    labels = labels or sorted(df["config_label"].unique())
     rows = []
-    for (beta, eps), g in df[df["config_label"].isin([a, b])].groupby(["beta", "eps"]):
-        s = g.pivot_table(index="seed", columns="config_label", values="solved", aggfunc="first").dropna()
-        if a not in s or b not in s:
-            continue
-        sa, sb = s[a].astype(bool), s[b].astype(bool)
-        counts = [int((sa & sb).sum()), int((sa & ~sb).sum()), int((~sa & sb).sum()), int((~sa & ~sb).sum())]
-        rows.append({"beta": beta, "eps": eps, "walls": len(s), "both": counts[0], f"only_{a}": counts[1],
-                     f"only_{b}": counts[2], "neither": counts[3], "p": mcnemar_exact(*counts)})
+    for (beta, eps), g in df[df["config_label"].isin(labels)].groupby(["beta", "eps"]):
+        s = g.pivot_table(index="seed", columns="config_label", values="solved", aggfunc="first")
+        for i, a in enumerate(labels):
+            for b in labels[i + 1:]:
+                if a not in s or b not in s:
+                    continue
+                pair = s[[a, b]].dropna()
+                sa, sb = pair[a].astype(bool), pair[b].astype(bool)
+                counts = [int((sa & sb).sum()), int((sa & ~sb).sum()), int((~sa & sb).sum()),
+                          int((~sa & ~sb).sum())]
+                rows.append({"beta": beta, "eps": eps, "a": a, "b": b, "walls": len(pair), "both": counts[0],
+                             "only_a": counts[1], "only_b": counts[2], "neither": counts[3],
+                             "p": mcnemar_exact(*counts), "pre_registered": {a, b} == set(PRE_REGISTERED)})
     out = pd.DataFrame(rows)
     if len(out):
-        out["p_holm"] = holm(out["p"])
+        out["p_holm"] = np.nan
+        for pre in (True, False):
+            m = out["pre_registered"] == pre
+            if m.any():
+                out.loc[m, "p_holm"] = holm(out.loc[m, "p"])
     return out
 
 
